@@ -154,6 +154,8 @@ export function QueueProvider({ children }) {
   const [customerEmail, setCustomerEmail] = useState('name@email.com');
   const [customerName, setCustomerName] = useState('Aarav');
   const [isCustomerVerified, setIsCustomerVerified] = useState(false);
+  const [authToken, setAuthToken] = useState(null);
+  const [authUser, setAuthUser] = useState(null);
 
   const [selectedBranchId, setSelectedBranchId] = useState(BRANCHES[0].id);
   const [selectedServiceId, setSelectedServiceId] = useState(SERVICES[0].id);
@@ -229,6 +231,18 @@ export function QueueProvider({ children }) {
             .join(' ');
     setCustomerName(derivedName || 'Aarav');
   }, []);
+
+  const completeCustomerAuth = useCallback(
+    ({ token, user }) => {
+      if (user?.email) {
+        loginCustomer(user.email);
+      }
+      setAuthToken(token || null);
+      setAuthUser(user || null);
+      setIsCustomerVerified(true);
+    },
+    [loginCustomer]
+  );
 
   const checkInCustomer = useCallback(
     (serviceIdOverride) => {
@@ -440,6 +454,9 @@ export function QueueProvider({ children }) {
     customerName,
     isCustomerVerified,
     setIsCustomerVerified,
+    authToken,
+    authUser,
+    completeCustomerAuth,
     loginCustomer,
     selectedBranchId,
     setSelectedBranchId,

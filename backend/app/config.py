@@ -1,17 +1,36 @@
 from functools import lru_cache
+from pathlib import Path
 
 from dotenv import load_dotenv
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-load_dotenv()
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+ENV_FILE = BACKEND_DIR / ".env"
+
+load_dotenv(ENV_FILE)
 
 
 class Settings(BaseSettings):
+    client_url: str = "http://localhost:5173"
     firebase_project_id: str | None = None
     firebase_key_path: str | None = None
+    jwt_secret: str | None = None
+    jwt_algorithm: str = "HS256"
+    jwt_expire_minutes: int = 1440
+    smtp_host: str = "smtp.gmail.com"
+    smtp_port: int = 587
+    smtp_user: str | None = None
+    smtp_pass: str | None = None
+    mail_from: str | None = None
+    smtp_timeout_seconds: int = 15
+    otp_ttl_seconds: int = 300
+    otp_max_attempts: int = 3
+    otp_lockout_seconds: int = 3600
+    otp_request_window_seconds: int = 900
+    otp_max_requests_per_window: int = 5
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=ENV_FILE,
         env_file_encoding="utf-8",
         extra="ignore",
     )
