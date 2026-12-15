@@ -1,41 +1,43 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
-import { QueueProvider } from './context/QueueContext';
-import { DemoBar } from './components/DemoBar';
-import { UserLoginPage } from './pages/user/UserLoginPage';
-import { UserOtpPage } from './pages/user/UserOtpPage';
-import { QrScannerPage } from './pages/user/QrScannerPage';
-import { BranchServicePickerPage } from './pages/user/BranchServicePickerPage';
-import { CheckInPage } from './pages/user/CheckInPage';
-import { LiveTokenPage } from './pages/user/LiveTokenPage';
-import { CalledStatePage } from './pages/user/CalledStatePage';
-import { StaffLoginPage } from './pages/org/StaffLoginPage';
-import { CounterScreenPage } from './pages/org/CounterScreenPage';
-import { ManagerDashboardPage } from './pages/org/ManagerDashboardPage';
-import { EntranceQrDisplayPage } from './pages/org/EntranceQrDisplayPage';
+import { AuthProvider } from './auth/AuthContext';
+import { ProtectedRoute } from './auth/ProtectedRoute';
+import { LoginPage } from './pages/LoginPage';
+import { VerifyOtpPage } from './pages/VerifyOtpPage';
+import { UserHomePage } from './pages/user/UserHomePage';
+import { OrgLoginPage } from './pages/org/OrgLoginPage';
+import { OrgDashboardPage } from './pages/org/OrgDashboardPage';
 
 export default function App() {
   return (
-    <QueueProvider>
+    <AuthProvider>
       <BrowserRouter>
         <Routes>
           <Route path="/" element={<Navigate to="/login" replace />} />
-          <Route path="/login" element={<UserLoginPage />} />
-          <Route path="/otp" element={<UserOtpPage />} />
-          <Route path="/qr-scanner" element={<QrScannerPage />} />
-          <Route path="/services" element={<BranchServicePickerPage />} />
-          <Route path="/check-in" element={<CheckInPage />} />
-          <Route path="/token" element={<LiveTokenPage />} />
-          <Route path="/called" element={<CalledStatePage />} />
+          <Route path="/login" element={<LoginPage />} />
+          <Route path="/verify" element={<VerifyOtpPage />} />
 
-          <Route path="/staff/login" element={<StaffLoginPage />} />
-          <Route path="/staff/counter" element={<CounterScreenPage />} />
-          <Route path="/staff/dashboard" element={<ManagerDashboardPage />} />
-          <Route path="/staff/qr" element={<EntranceQrDisplayPage />} />
+          <Route
+            path="/user/*"
+            element={
+              <ProtectedRoute requiredRole="user" loginPath="/login">
+                <UserHomePage />
+              </ProtectedRoute>
+            }
+          />
+
+          <Route path="/org/login" element={<OrgLoginPage />} />
+          <Route
+            path="/org/*"
+            element={
+              <ProtectedRoute requiredRole="staff" loginPath="/org/login">
+                <OrgDashboardPage />
+              </ProtectedRoute>
+            }
+          />
 
           <Route path="*" element={<Navigate to="/login" replace />} />
         </Routes>
-        <DemoBar />
       </BrowserRouter>
-    </QueueProvider>
+    </AuthProvider>
   );
 }
