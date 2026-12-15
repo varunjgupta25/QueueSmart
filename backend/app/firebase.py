@@ -1,0 +1,22 @@
+from pathlib import Path
+
+import firebase_admin
+from firebase_admin import credentials, firestore
+
+from app.config import get_settings
+
+
+def get_firestore_client():
+    try:
+        app = firebase_admin.get_app()
+    except ValueError:
+        settings = get_settings()
+        project_id = settings.firebase_project_id
+        options = {"projectId": project_id} if project_id else None
+        credential = None
+        if settings.firebase_key_path:
+            key_path = Path(settings.firebase_key_path).expanduser()
+            credential = credentials.Certificate(str(key_path))
+        app = firebase_admin.initialize_app(credential=credential, options=options)
+
+    return firestore.client(app=app)
