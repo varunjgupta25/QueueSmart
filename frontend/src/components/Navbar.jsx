@@ -1,0 +1,47 @@
+import { LogOut } from 'lucide-react';
+import { BrandMark } from './BrandMark';
+
+export function Navbar({ user, onLogout, subtitle = 'QueueSmart', desktop = false }) {
+  return (
+    <header
+      className={`bg-surface border-b border-border ${
+        desktop ? 'px-xl py-md' : 'px-md py-sm'
+      } flex flex-wrap items-center justify-between gap-sm`}
+    >
+      <div className="flex items-center gap-sm min-w-0">
+        <div
+          className={`${
+            desktop ? 'w-9 h-9 rounded-md' : 'w-8 h-8 rounded-sm'
+          } bg-primary flex items-center justify-center text-on-primary shrink-0`}
+          aria-hidden="true"
+        >
+          <BrandMark size={desktop ? 20 : 18} />
+        </div>
+        <div className="flex flex-col min-w-0">
+          <span className="font-label text-label-lg text-on-surface truncate">
+            {subtitle}
+          </span>
+          {user?.email && (
+            <span className="font-body text-body-md text-muted truncate">{user.email}</span>
+          )}
+        </div>
+      </div>
+
+      <div className="flex items-center gap-sm shrink-0">
+        {user?.role && (
+          <span className="inline-flex items-center px-sm py-xs rounded-full bg-primary-soft text-primary font-label text-label-md capitalize">
+            {user.role}
+          </span>
+        )}
+        <button
+          type="button"
+          onClick={onLogout}
+          className="inline-flex items-center justify-center gap-xs h-[40px] px-md rounded-md bg-surface text-on-surface border border-border hover:bg-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary transition-colors duration-state-change"
+        >
+          <LogOut className="w-4 h-4" aria-hidden="true" />
+          <span className="font-label text-label-md">Log out</span>
+        </button>
+      </div>
+    </header>
+  );
+}
