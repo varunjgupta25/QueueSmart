@@ -1,0 +1,436 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import { ArrowLeft, Check, RotateCcw, Ticket, Volume2, VolumeX } from 'lucide-react';
+import {
+  getMyToken,
+  getOrgs,
+  joinQueue,
+  leaveQueue,
+  skipToken,
+  subscribeQueue,
+} from '../../api';
+import { useAuth } from '../../auth/AuthContext';
+import { AlertBanner } from '../../components/AlertBanner';
+import { CircularProgress } from '../../components/CircularProgress';
+import { LiveBadge } from '../../components/LiveBadge';
+import { Navbar } from '../../components/Navbar';
+import { TokenCard } from '../../components/TokenCard';
+import { getServiceLabel } from '../../utils/formatters';
+
+function playAlertChime() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(660, ctx.currentTime);
+    osc.frequency.setValueAtTime(880, ctx.currentTime + 0.12);
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.36);
+  } catch {
+    // Ignore audio context blocks when user hasn't interacted yet
+  }
+}
+
+export function UserLiveTokenPage() {
+  const { user, logout } = useAuth();
+  const navigate = useNavigate();
+
+  const [token, setToken] = useState(null);
+  const [orgName, setOrgName] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [leaving, setLeaving] = useState(false);
+  const [rejoining, setRejoining] = useState(false);
+  const [errorMessage, setErrorMessage] = useState('');
+  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [countdownSeconds, setCountdownSeconds] = useState(120);
+
+  const almostNotifiedRef = useRef(false);
+  const calledNotifiedRef = useRef(false);
+  const countdownExpiredRef = useRef(false);
+
+  const loadToken = useCallback(async () => {
+    setLoading(true);
+    setErrorMessage('');
+    try {
+      const [myToken, orgs] = await Promise.all([getMyToken(), getOrgs()]);
+      setToken(myToken);
+      if (myToken) {
+        const matchedOrg = orgs.find((o) => o.id === myToken.org_id);
+        setOrgName(matchedOrg?.name || 'QueueSmart Branch');
+      }
+    } catch (err) {
+      setErrorMessage(err?.error || err?.message || 'Unable to load your token.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadToken();
+  }, [loadToken]);
+
+  const tokenId = token?.id;
+  const tokenOrgId = token?.org_id;
+  const tokenService = token?.service;
+
+  useEffect(() => {
+    if (!tokenId || !tokenOrgId || !tokenService) return undefined;
+
+    const unsubscribe = subscribeQueue(tokenOrgId, tokenService, ({ tokens }) => {
+      const updated = tokens.find((t) => t.id === tokenId);
+      if (updated) {
+        setToken(updated);
+      }
+    });
+
+    return () => unsubscribe();
+  }, [tokenId, tokenOrgId, tokenService]);
+
+  const isAlmostTurn = Boolean(
+    token &&
+      token.status === 'waiting' &&
+      ((typeof token.position === 'number' && token.position > 0 && token.position <= 3) ||
+        (typeof token.eta_minutes === 'number' && token.eta_minutes <= 10))
+  );
+
+  useEffect(() => {
+    if (isAlmostTurn && !almostNotifiedRef.current) {
+      almostNotifiedRef.current = true;
+      if (soundEnabled) {
+        playAlertChime();
+      }
+    } else if (!isAlmostTurn) {
+      almostNotifiedRef.current = false;
+    }
+  }, [isAlmostTurn, soundEnabled]);
+
+  useEffect(() => {
+    if (token?.status === 'called') {
+      if (!calledNotifiedRef.current) {
+        calledNotifiedRef.current = true;
+        countdownExpiredRef.current = false;
+        setCountdownSeconds(120);
+        if (soundEnabled) {
+          playAlertChime();
+        }
+      }
+    } else {
+      calledNotifiedRef.current = false;
+    }
+  }, [token?.status, soundEnabled]);
+
+  useEffect(() => {
+    if (token?.status !== 'called') return undefined;
+    if (countdownSeconds <= 0) {
+      if (!countdownExpiredRef.current && token.counter) {
+        countdownExpiredRef.current = true;
+        skipToken(token.counter, token.org_id).catch(() => {
+          setToken((prev) => (prev ? { ...prev, status: 'skipped' } : prev));
+        });
+      }
+      return undefined;
+    }
+
+    const timer = setInterval(() => {
+      setCountdownSeconds((s) => Math.max(0, s - 1));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [token?.status, token?.counter, token?.org_id, countdownSeconds]);
+
+  const handleLeave = async () => {
+    setLeaving(true);
+    setErrorMessage('');
+    try {
+      await leaveQueue();
+      navigate('/user', { replace: true });
+    } catch (err) {
+      setErrorMessage(err?.error || err?.message || 'Could not leave the queue.');
+    } finally {
+      setLeaving(false);
+    }
+  };
+
+  const handleRejoin = async () => {
+    if (!token || rejoining) return;
+    setRejoining(true);
+    setErrorMessage('');
+    try {
+      const nextToken = await joinQueue({
+        org_id: token.org_id,
+        service: token.service,
+        lat: 0,
+        lng: 0,
+        qr_token: '',
+      });
+      almostNotifiedRef.current = false;
+      calledNotifiedRef.current = false;
+      countdownExpiredRef.current = false;
+      setToken(nextToken);
+    } catch (err) {
+      setErrorMessage(err?.error || err?.message || 'Unable to rejoin queue.');
+    } finally {
+      setRejoining(false);
+    }
+  };
+
+  const handleLogout = () => {
+    logout();
+    navigate('/login', { replace: true });
+  };
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-background text-on-surface font-body">
+        <div className="min-h-screen w-full max-w-[390px] mx-auto flex flex-col">
+          <Navbar user={user} onLogout={handleLogout} subtitle="QueueSmart" />
+          <main className="flex-1 px-md py-lg flex flex-col gap-md">
+            <div className="h-80 rounded-lg bg-surface border border-border animate-pulse" />
+            <div className="h-16 rounded-lg bg-surface border border-border animate-pulse" />
+          </main>
+        </div>
+      </div>
+    );
+  }
+
+  if (!token) {
+    return (
+      <div className="min-h-screen bg-background text-on-surface font-body">
+        <div className="min-h-screen w-full max-w-[390px] mx-auto flex flex-col">
+          <Navbar user={user} onLogout={handleLogout} subtitle="QueueSmart" />
+          <main className="flex-1 px-md py-lg flex flex-col justify-center gap-md">
+            <AlertBanner variant="error" title="Error" message={errorMessage} />
+            <div className="bg-surface border border-border rounded-lg p-lg shadow-sm flex flex-col items-center text-center gap-md">
+              <div className="w-12 h-12 rounded-full bg-primary-soft text-primary flex items-center justify-center">
+                <Ticket className="w-6 h-6" aria-hidden="true" />
+              </div>
+              <div className="flex flex-col gap-xs">
+                <h1 className="font-headline text-headline-md text-on-surface">
+                  No active token
+                </h1>
+                <p className="font-body text-body-md text-muted">
+                  Pick a branch and service to join the virtual queue.
+                </p>
+              </div>
+              <Link
+                to="/user"
+                className="inline-flex items-center justify-center w-full h-[48px] px-lg rounded-md bg-primary text-on-primary font-label text-label-lg"
+              >
+                Choose a service
+              </Link>
+            </div>
+          </main>
+        </div>
+      </div>
+    );
+  }
+
+  if (token.status === 'called' || token.status === 'serving') {
+    const mins = Math.floor(countdownSeconds / 60);
+    const secs = String(countdownSeconds % 60).padStart(2, '0');
+
+    return (
+      <div className="min-h-screen bg-success text-on-primary font-body">
+        <main className="min-h-screen w-full max-w-[390px] mx-auto px-md py-xl flex flex-col justify-center gap-lg">
+          <article className="bg-surface border border-border rounded-lg p-lg shadow-sm flex flex-col items-center text-center gap-lg text-on-surface">
+            <div
+              className="w-14 h-14 rounded-full bg-success text-on-primary flex items-center justify-center"
+              aria-hidden="true"
+            >
+              <Check className="w-7 h-7" />
+            </div>
+
+            <div className="flex flex-col gap-xs">
+              <h1 className="font-headline text-headline-lg text-success">
+                Your turn, Counter {token.counter ?? 1}
+              </h1>
+              <p className="font-body text-body-md text-muted">{orgName}</p>
+            </div>
+
+            <div className="w-full py-md px-lg rounded-md bg-background border border-border">
+              <p className="font-body text-body-md text-muted mb-xs">Token</p>
+              <p className="font-display text-display-lg text-on-surface tabular-nums">
+                {token.id}
+              </p>
+              <p className="font-body text-body-md text-muted mt-xs">
+                {getServiceLabel(token.service)}
+              </p>
+            </div>
+
+            <div className="flex flex-col items-center gap-sm">
+              <CircularProgress
+                progress={countdownSeconds / 120}
+                strokeColor={countdownSeconds <= 30 ? '#DC2626' : '#12883E'}
+                size={112}
+                radius={48}
+                strokeWidth={8}
+              >
+                <span className="font-headline text-headline-md text-on-surface tabular-nums">
+                  {mins}:{secs}
+                </span>
+              </CircularProgress>
+              <p className="font-body text-body-md text-muted text-pretty">
+                Please reach Counter {token.counter ?? 1} within 2 minutes or your token will be
+                skipped.
+              </p>
+            </div>
+
+            <AlertBanner variant="error" message={errorMessage} className="w-full text-left" />
+
+            <button
+              type="button"
+              onClick={handleLeave}
+              disabled={leaving}
+              className="inline-flex items-center justify-center min-h-[44px] px-md text-danger hover:underline rounded-md font-label text-label-md"
+            >
+              {leaving ? 'Leaving queue...' : "Can't make it? Leave queue"}
+            </button>
+          </article>
+        </main>
+      </div>
+    );
+  }
+
+  if (token.status === 'skipped') {
+    return (
+      <div className="min-h-screen bg-background text-on-surface font-body">
+        <div className="min-h-screen w-full max-w-[390px] mx-auto flex flex-col">
+          <Navbar user={user} onLogout={handleLogout} subtitle="QueueSmart" />
+          <main className="flex-1 px-md py-lg flex flex-col justify-center gap-md">
+            <AlertBanner variant="error" message={errorMessage} />
+            <article className="bg-surface border border-danger rounded-lg p-lg shadow-sm flex flex-col items-center text-center gap-md">
+              <div className="w-12 h-12 rounded-full bg-surface border border-danger text-danger flex items-center justify-center">
+                <RotateCcw className="w-6 h-6" aria-hidden="true" />
+              </div>
+              <div className="flex flex-col gap-xs">
+                <h1 className="font-headline text-headline-md text-danger">You were skipped</h1>
+                <p className="font-body text-body-md text-muted text-pretty">
+                  Token {token.id} ({getServiceLabel(token.service)}) missed its turn window. Rejoin
+                  to get a new spot in line.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleRejoin}
+                disabled={rejoining}
+                className="inline-flex items-center justify-center w-full h-[48px] px-lg rounded-md bg-primary text-on-primary font-label text-label-lg hover:opacity-95 disabled:opacity-60"
+              >
+                {rejoining ? 'Rejoining...' : 'Rejoin queue'}
+              </button>
+              <Link
+                to="/user"
+                className="inline-flex items-center justify-center min-h-[44px] px-md text-primary font-label text-label-md hover:underline"
+              >
+                Pick another service
+              </Link>
+            </article>
+          </main>
+        </div>
+      </div>
+    );
+  }
+
+  if (token.status === 'done') {
+    return (
+      <div className="min-h-screen bg-background text-on-surface font-body">
+        <div className="min-h-screen w-full max-w-[390px] mx-auto flex flex-col">
+          <Navbar user={user} onLogout={handleLogout} subtitle="QueueSmart" />
+          <main className="flex-1 px-md py-lg flex flex-col justify-center gap-md">
+            <article className="bg-surface border border-border rounded-lg p-lg shadow-sm flex flex-col items-center text-center gap-md">
+              <div className="w-12 h-12 rounded-full bg-success text-on-primary flex items-center justify-center">
+                <Check className="w-6 h-6" aria-hidden="true" />
+              </div>
+              <div className="flex flex-col gap-xs">
+                <h1 className="font-headline text-headline-md text-on-surface">
+                  Service completed
+                </h1>
+                <p className="font-body text-body-md text-muted">
+                  Token {token.id} has been marked done. Thank you for visiting!
+                </p>
+              </div>
+              <Link
+                to="/user"
+                className="inline-flex items-center justify-center w-full h-[48px] px-lg rounded-md bg-primary text-on-primary font-label text-label-lg"
+              >
+                Join another queue
+              </Link>
+            </article>
+          </main>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-background text-on-surface font-body">
+      <div className="min-h-screen w-full max-w-[390px] mx-auto flex flex-col">
+        <Navbar user={user} onLogout={handleLogout} subtitle="QueueSmart" />
+
+        <main className="flex-1 px-md py-lg flex flex-col gap-md">
+          <header className="flex items-center justify-between gap-sm">
+            <div className="flex items-center gap-xs min-w-0">
+              <Link
+                to="/user"
+                aria-label="Back to services"
+                className="inline-flex items-center justify-center w-[40px] h-[40px] rounded-md bg-surface text-on-surface border border-border hover:bg-background shrink-0"
+              >
+                <ArrowLeft className="w-5 h-5" aria-hidden="true" />
+              </Link>
+              <div className="min-w-0">
+                <p className="font-label text-label-md text-on-surface truncate">{orgName}</p>
+                <p className="font-body text-body-md text-muted">Live queue updates</p>
+              </div>
+            </div>
+            <LiveBadge ariaLabel="Live queue connection active" />
+          </header>
+
+          {isAlmostTurn && (
+            <AlertBanner
+              variant="warning"
+              title="Almost your turn"
+              message={`You are ${
+                token.position === 1 ? 'next in line' : `#${token.position} in line`
+              } (~${token.eta_minutes} min). Please head toward the counter.`}
+              action={
+                <button
+                  type="button"
+                  onClick={() => setSoundEnabled((prev) => !prev)}
+                  aria-label={soundEnabled ? 'Mute alert sound' : 'Unmute alert sound'}
+                  className="inline-flex items-center gap-1 h-[36px] px-sm rounded-md bg-background border border-border font-label text-body-md text-on-surface hover:bg-surface"
+                >
+                  {soundEnabled ? (
+                    <>
+                      <Volume2 className="w-4 h-4 text-primary" aria-hidden="true" />
+                      <span>Sound</span>
+                    </>
+                  ) : (
+                    <>
+                      <VolumeX className="w-4 h-4 text-muted" aria-hidden="true" />
+                      <span>Muted</span>
+                    </>
+                  )}
+                </button>
+              }
+            />
+          )}
+
+          <AlertBanner variant="error" title="Error" message={errorMessage} />
+
+          <TokenCard token={token} leaving={leaving} onLeave={handleLeave} />
+
+          <div className="bg-primary-soft border border-primary/20 rounded-lg p-md flex items-center justify-between gap-sm">
+            <p className="font-body text-body-md text-on-surface text-pretty">
+              This card updates automatically when counters call the next token.
+            </p>
+          </div>
+        </main>
+      </div>
+    </div>
+  );
+}

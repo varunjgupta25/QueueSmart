@@ -3,9 +3,10 @@ import { AuthProvider } from './auth/AuthContext';
 import { ProtectedRoute } from './auth/ProtectedRoute';
 import { LoginPage } from './pages/LoginPage';
 import { VerifyOtpPage } from './pages/VerifyOtpPage';
-import { UserHomePage } from './pages/user/UserHomePage';
+import { UserBranchServicePage } from './pages/user/UserBranchServicePage';
+import { UserLiveTokenPage } from './pages/user/UserLiveTokenPage';
 import { OrgLoginPage } from './pages/org/OrgLoginPage';
-import { OrgDashboardPage } from './pages/org/OrgDashboardPage';
+import { OrgCounterPage } from './pages/org/OrgCounterPage';
 
 export default function App() {
   return (
@@ -17,10 +18,26 @@ export default function App() {
           <Route path="/verify" element={<VerifyOtpPage />} />
 
           <Route
+            path="/user"
+            element={
+              <ProtectedRoute requiredRole="user" loginPath="/login">
+                <UserBranchServicePage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/user/token"
+            element={
+              <ProtectedRoute requiredRole="user" loginPath="/login">
+                <UserLiveTokenPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
             path="/user/*"
             element={
               <ProtectedRoute requiredRole="user" loginPath="/login">
-                <UserHomePage />
+                <Navigate to="/user" replace />
               </ProtectedRoute>
             }
           />
@@ -30,7 +47,7 @@ export default function App() {
             path="/org/*"
             element={
               <ProtectedRoute requiredRole="staff" loginPath="/org/login">
-                <OrgDashboardPage />
+                <OrgCounterPage />
               </ProtectedRoute>
             }
           />

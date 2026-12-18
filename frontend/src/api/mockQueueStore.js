@@ -1,0 +1,404 @@
+// TEMP: in-memory + localStorage/BroadcastChannel fake queue store for Phase 2 mocks.
+// Components must NEVER import this module directly; always go through src/api/index.js.
+import seedData from '../mocks/queue.json';
+
+const STORAGE_KEY = 'queuesmart_mock_queue_v1';
+const CHANNEL_NAME = 'queuesmart_mock_queue_sync';
+
+const listeners = new Set();
+let channel = null;
+
+function getChannel() {
+  if (typeof BroadcastChannel === 'undefined') return null;
+  if (!channel) {
+    channel = new BroadcastChannel(CHANNEL_NAME);
+    channel.onmessage = (event) => {
+      if (event?.data?.type === 'QUEUE_CHANGED') {
+        notifyListeners(event.data.orgId, event.data.service);
+      }
+    };
+  }
+  return channel;
+}
+
+function cloneSeed() {
+  return JSON.parse(
+    JSON.stringify({
+      tokens: seedData.tokens,
+      nextNumber: seedData.nextNumber,
+    })
+  );
+}
+
+function recomputeQueue(tokens) {
+  const groups = new Map();
+  for (const token of tokens) {
+    if (token.status === 'waiting') {
+      const key = `${token.org_id}::${token.service}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(token);
+    }
+  }
+
+  const waitingMeta = new Map();
+  for (const list of groups.values()) {
+    list.sort((a, b) => a.number - b.number);
+    list.forEach((tok, idx) => {
+      const peopleAhead = idx;
+      waitingMeta.set(tok.id, {
+        position: idx + 1,
+        eta_minutes: peopleAhead * 3,
+      });
+    });
+  }
+
+  return tokens.map((tok) => {
+    if (tok.status === 'waiting') {
+      const meta = waitingMeta.get(tok.id);
+      return {
+        ...tok,
+        position: meta.position,
+        eta_minutes: meta.eta_minutes,
+      };
+    }
+    if (tok.status === 'called' || tok.status === 'serving') {
+      return {
+        ...tok,
+        position: 0,
+        eta_minutes: 0,
+      };
+    }
+    return {
+      ...tok,
+      position: null,
+      eta_minutes: 0,
+    };
+  });
+}
+
+function readState() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed.tokens) && typeof parsed.nextNumber === 'number') {
+        return {
+          tokens: recomputeQueue(parsed.tokens),
+          nextNumber: parsed.nextNumber,
+        };
+      }
+    }
+  } catch {
+    // Fall back to seed data if storage is unavailable or corrupted
+  }
+  const initial = cloneSeed();
+  initial.tokens = recomputeQueue(initial.tokens);
+  writeState(initial, null, null, false);
+  return initial;
+}
+
+function writeState(state, changedOrgId, changedService, broadcast = true) {
+  const normalized = {
+    tokens: recomputeQueue(state.tokens),
+    nextNumber: state.nextNumber,
+  };
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
+  } catch {
+    // Ignore storage quota issues
+  }
+  if (broadcast) {
+    notifyListeners(changedOrgId, changedService);
+    const ch = getChannel();
+    if (ch) {
+      ch.postMessage({
+        type: 'QUEUE_CHANGED',
+        orgId: changedOrgId,
+        service: changedService,
+      });
+    }
+  }
+  return normalized;
+}
+
+function notifyListeners(changedOrgId, changedService) {
+  const state = readState();
+  for (const listener of listeners) {
+    if (
+      (!changedOrgId || listener.orgId === changedOrgId) &&
+      (!changedService || listener.service === changedService)
+    ) {
+      const scopedTokens = state.tokens.filter(
+        (t) => t.org_id === listener.orgId && t.service === listener.service
+      );
+      listener.callback({
+        event: 'queue_update',
+        service: listener.service,
+        tokens: scopedTokens,
+      });
+    }
+  }
+}
+
+if (typeof window !== 'undefined') {
+  getChannel();
+  window.addEventListener('storage', (event) => {
+    if (event.key === STORAGE_KEY) {
+      notifyListeners(null, null);
+    }
+  });
+}
+
+function getCurrentUserEmail() {
+  try {
+    const tabUser = sessionStorage.getItem('queuesmart_tab_user');
+    if (tabUser) {
+      const parsed = JSON.parse(tabUser);
+      if (parsed?.email) return parsed.email;
+    }
+    const rawUser = localStorage.getItem('queuesmart_user');
+    if (rawUser) {
+      const parsed = JSON.parse(rawUser);
+      if (parsed?.email) return parsed.email;
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return 'user@example.com';
+}
+
+function isActiveStatus(status) {
+  return status === 'waiting' || status === 'called' || status === 'serving';
+}
+
+export function mockGetOrgs() {
+  return seedData.orgs.map((org) => ({ ...org }));
+}
+
+export function mockGetServices(orgId) {
+  const orgExists = seedData.orgs.some((o) => o.id === orgId);
+  if (!orgExists) {
+    throw { error: 'Organization not found', code: 'ORG_NOT_FOUND' };
+  }
+  const state = readState();
+  return seedData.serviceCatalog.map((service) => {
+    const waitingCount = state.tokens.filter(
+      (t) => t.org_id === orgId && t.service === service && t.status === 'waiting'
+    ).length;
+    return {
+      service,
+      waiting: waitingCount,
+      eta_minutes: waitingCount * 3,
+    };
+  });
+}
+
+export function mockJoinQueue({ org_id, service }) {
+  const orgExists = seedData.orgs.some((o) => o.id === org_id);
+  if (!orgExists) {
+    throw { error: 'Organization not found', code: 'ORG_NOT_FOUND' };
+  }
+  if (!seedData.serviceCatalog.includes(service)) {
+    throw { error: 'Service not found', code: 'SERVICE_NOT_FOUND' };
+  }
+
+  const userEmail = getCurrentUserEmail();
+  const state = readState();
+
+  const existingActive = state.tokens.find(
+    (t) => t.user_email === userEmail && isActiveStatus(t.status)
+  );
+  if (existingActive) {
+    throw { error: 'You are already in a queue', code: 'ALREADY_IN_QUEUE' };
+  }
+
+  const number = state.nextNumber;
+  const newToken = {
+    id: `T-${String(number).padStart(3, '0')}`,
+    user_email: userEmail,
+    org_id,
+    service,
+    number,
+    status: 'waiting',
+    position: 1,
+    eta_minutes: 0,
+    counter: null,
+    joined_at: new Date().toISOString(),
+  };
+
+  const nextState = writeState(
+    {
+      tokens: [...state.tokens, newToken],
+      nextNumber: number + 1,
+    },
+    org_id,
+    service
+  );
+
+  return nextState.tokens.find((t) => t.id === newToken.id);
+}
+
+export function mockGetMyToken() {
+  const userEmail = getCurrentUserEmail();
+  const state = readState();
+  const active = state.tokens.find(
+    (t) => t.user_email === userEmail && isActiveStatus(t.status)
+  );
+  if (active) return { ...active };
+  return null;
+}
+
+export function mockLeaveQueue() {
+  const userEmail = getCurrentUserEmail();
+  const state = readState();
+  const active = state.tokens.find(
+    (t) => t.user_email === userEmail && isActiveStatus(t.status)
+  );
+  if (!active) {
+    throw { error: 'No active token found', code: 'NOT_IN_QUEUE' };
+  }
+
+  const updatedTokens = state.tokens.map((t) =>
+    t.id === active.id ? { ...t, status: 'done', position: null, eta_minutes: 0 } : t
+  );
+  writeState({ ...state, tokens: updatedTokens }, active.org_id, active.service);
+  return { ok: true };
+}
+
+function resolveCounter(counterId) {
+  const numericId = Number(counterId);
+  for (const [orgId, list] of Object.entries(seedData.counters)) {
+    const found = list.find((c) => c.id === numericId);
+    if (found) {
+      return { orgId, counter: found };
+    }
+  }
+  return null;
+}
+
+// TEMP: resolves counter within a specific org when counter IDs overlap across orgs
+function findCounterInOrg(orgId, counterId) {
+  const list = seedData.counters[orgId] || [];
+  return list.find((c) => c.id === Number(counterId)) || null;
+}
+
+export function mockGetCounters(orgId) {
+  const list = seedData.counters[orgId] || [];
+  const state = readState();
+  return list.map((c) => {
+    const activeToken = state.tokens.find(
+      (t) =>
+        t.org_id === orgId &&
+        t.counter === c.id &&
+        (t.status === 'called' || t.status === 'serving')
+    );
+    return {
+      id: c.id,
+      service: c.service,
+      status: activeToken ? 'serving' : 'idle',
+    };
+  });
+}
+
+export function mockCallNext(counterId, orgIdHint = 'o1') {
+  const counter =
+    findCounterInOrg(orgIdHint, counterId) || resolveCounter(counterId)?.counter;
+  const orgId = findCounterInOrg(orgIdHint, counterId)
+    ? orgIdHint
+    : resolveCounter(counterId)?.orgId;
+
+  if (!counter || !orgId) {
+    throw { error: 'Counter not found', code: 'COUNTER_NOT_FOUND' };
+  }
+
+  const state = readState();
+  const busy = state.tokens.find(
+    (t) =>
+      t.org_id === orgId &&
+      t.counter === counter.id &&
+      (t.status === 'called' || t.status === 'serving')
+  );
+  if (busy) {
+    throw {
+      error: `Counter ${counter.id} is already serving ${busy.id}`,
+      code: 'COUNTER_BUSY',
+    };
+  }
+
+  const waitingForService = state.tokens
+    .filter(
+      (t) => t.org_id === orgId && t.service === counter.service && t.status === 'waiting'
+    )
+    .sort((a, b) => a.number - b.number);
+
+  if (waitingForService.length === 0) {
+    throw { error: 'No customers waiting in this queue', code: 'QUEUE_EMPTY' };
+  }
+
+  const nextToken = waitingForService[0];
+  const updatedTokens = state.tokens.map((t) =>
+    t.id === nextToken.id
+      ? { ...t, status: 'called', counter: counter.id, position: 0, eta_minutes: 0 }
+      : t
+  );
+
+  const nextState = writeState({ ...state, tokens: updatedTokens }, orgId, counter.service);
+  return { ...nextState.tokens.find((t) => t.id === nextToken.id) };
+}
+
+function transitionActiveCounterToken(counterId, nextStatus, orgIdHint = 'o1') {
+  const counter =
+    findCounterInOrg(orgIdHint, counterId) || resolveCounter(counterId)?.counter;
+  const orgId = findCounterInOrg(orgIdHint, counterId)
+    ? orgIdHint
+    : resolveCounter(counterId)?.orgId;
+
+  if (!counter || !orgId) {
+    throw { error: 'Counter not found', code: 'COUNTER_NOT_FOUND' };
+  }
+
+  const state = readState();
+  const active = state.tokens.find(
+    (t) =>
+      t.org_id === orgId &&
+      t.counter === counter.id &&
+      (t.status === 'called' || t.status === 'serving')
+  );
+  if (!active) {
+    throw { error: `No active token at Counter ${counter.id}`, code: 'NO_ACTIVE_TOKEN' };
+  }
+
+  const updatedTokens = state.tokens.map((t) =>
+    t.id === active.id ? { ...t, status: nextStatus, position: null, eta_minutes: 0 } : t
+  );
+
+  writeState({ ...state, tokens: updatedTokens }, orgId, counter.service);
+  return { ok: true };
+}
+
+export function mockSkipToken(counterId, orgIdHint = 'o1') {
+  return transitionActiveCounterToken(counterId, 'skipped', orgIdHint);
+}
+
+export function mockCompleteToken(counterId, orgIdHint = 'o1') {
+  return transitionActiveCounterToken(counterId, 'done', orgIdHint);
+}
+
+export function mockSubscribeQueue(orgId, service, callback) {
+  const entry = { orgId, service, callback };
+  listeners.add(entry);
+
+  const state = readState();
+  const scopedTokens = state.tokens.filter(
+    (t) => t.org_id === orgId && t.service === service
+  );
+  callback({
+    event: 'queue_update',
+    service,
+    tokens: scopedTokens,
+  });
+
+  return () => {
+    listeners.delete(entry);
+  };
+}
