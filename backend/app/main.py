@@ -1,40 +1,36 @@
-from fastapi import FastAPI, Request
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from contextlib import asynccontextmanager
 
-from app.config import get_settings
-from app.routers import auth, health, websocket
-from app.services.otp_service import OtpError
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.config import get_settings, require_jwt_secret
+from app.errors import register_exception_handlers
+from app.routers import auth, health, orgs, queue, websocket
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Fail fast on startup if JWT_SECRET is missing or empty.
+    require_jwt_secret()
+    yield
+
 
 settings = get_settings()
 
-app = FastAPI(title="QueueSmart Backend")
-
-allowed_origins = list(dict.fromkeys([
-    settings.client_url,
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-]))
+app = FastAPI(title="QueueSmart Backend", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=allowed_origins,
+    allow_origins=[settings.client_url],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-
-@app.exception_handler(OtpError)
-async def handle_otp_error(_request: Request, exc: OtpError) -> JSONResponse:
-    headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after is not None else None
-    return JSONResponse(
-        status_code=exc.status_code,
-        content={"error": exc.message, "code": exc.code},
-        headers=headers,
-    )
-
+register_exception_handlers(app)
 
 app.include_router(auth.router)
+app.include_router(orgs.router)
+app.include_router(queue.router)
 app.include_router(health.router)
 app.include_router(websocket.router)

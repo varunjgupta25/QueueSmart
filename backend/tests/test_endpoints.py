@@ -1,10 +1,29 @@
 from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
+import pytest
 
+from app.config import get_settings
+from app.deps import get_repo
 from app.main import app
+from app.repo import FakeRepository
 
-client = TestClient(app)
+
+@pytest.fixture(autouse=True)
+def configure_test_jwt_secret(monkeypatch):
+    get_settings.cache_clear()
+    monkeypatch.setenv("JWT_SECRET", "test-jwt-secret-for-unit-tests-only")
+    yield
+    app.dependency_overrides.clear()
+    get_settings.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def configure_test_jwt_secret(monkeypatch):
+    get_settings.cache_clear()
+    monkeypatch.setenv("JWT_SECRET", "test-jwt-secret-for-unit-tests-only")
+    yield
+    get_settings.cache_clear()
 
 
 def test_health_endpoint_reads_and_writes_firestore_document():
@@ -13,7 +32,8 @@ def test_health_endpoint_reads_and_writes_firestore_document():
     firestore_client.collection.return_value.document.return_value = health_document
 
     with patch("app.routers.health.get_firestore_client", return_value=firestore_client):
-        response = client.get("/api/health")
+        with TestClient(app) as client:
+            response = client.get("/api/health")
 
     assert response.status_code == 200
     assert response.json() == {"ok": True, "db": True}
@@ -27,12 +47,37 @@ def test_health_endpoint_reports_firestore_failure():
         "app.routers.health.get_firestore_client",
         side_effect=RuntimeError("Firestore unavailable"),
     ):
-        response = client.get("/api/health")
+        with TestClient(app) as client:
+            response = client.get("/api/health")
 
     assert response.status_code == 503
-    assert response.json() == {"detail": {"ok": False, "db": False}}
+    assert response.json() == {
+        "error": "Firestore is unavailable.",
+        "code": "DB_UNAVAILABLE",
+    }
 
 
 def test_websocket_endpoint_accepts_and_sends_hello():
-    with client.websocket_connect("/ws/org-123") as websocket:
-        assert websocket.receive_json() == {"event": "hello", "org": "org-123"}
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/org-123") as websocket:
+            assert websocket.receive_json() == {"event": "hello", "org": "org-123"}
+
+
+def test_app_refuses_startup_when_jwt_secret_empty(monkeypatch):
+    get_settings.cache_clear()
+    monkeypatch.setenv("JWT_SECRET", "")
+
+    with pytest.raises(RuntimeError, match="JWT_SECRET"):
+        with TestClient(app):
+            pass
+
+
+def test_validation_errors_return_contract_error_shape():
+    app.dependency_overrides[get_repo] = lambda: FakeRepository()
+    with TestClient(app) as client:
+        response = client.post("/api/auth/request-otp", json={"email": "not-an-email"})
+
+    assert response.status_code == 422
+    body = response.json()
+    assert body["code"] == "VALIDATION_ERROR"
+    assert isinstance(body["error"], str) and body["error"]
