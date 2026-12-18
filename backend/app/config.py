@@ -39,3 +39,13 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+def require_jwt_secret() -> str:
+    """Return configured JWT_SECRET or refuse startup/auth if missing or empty."""
+    secret = (get_settings().jwt_secret or "").strip()
+    if not secret:
+        raise RuntimeError(
+            "JWT_SECRET must be set and non-empty in environment or backend/.env."
+        )
+    return secret
