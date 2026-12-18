@@ -1,0 +1,139 @@
+{
+  "orgs": [
+    {
+      "id": "o1",
+      "name": "HDFC Bank, Virar West Branch",
+      "type": "bank",
+      "lat": 19.4564,
+      "lng": 72.8119,
+      "radius_m": 50
+    },
+    {
+      "id": "o2",
+      "name": "HDFC Bank, Vasai Road Branch",
+      "type": "bank",
+      "lat": 19.3833,
+      "lng": 72.8333,
+      "radius_m": 50
+    },
+    {
+      "id": "o3",
+      "name": "HDFC Bank, Borivali West Branch",
+      "type": "bank",
+      "lat": 19.2307,
+      "lng": 72.8567,
+      "radius_m": 50
+    }
+  ],
+  "serviceCatalog": [
+    "cash",
+    "account",
+    "loan"
+  ],
+  "counters": {
+    "o1": [
+      { "id": 1, "service": "cash", "status": "idle" },
+      { "id": 2, "service": "cash", "status": "idle" },
+      { "id": 3, "service": "account", "status": "idle" },
+      { "id": 4, "service": "cash", "status": "idle" },
+      { "id": 5, "service": "loan", "status": "idle" }
+    ],
+    "o2": [
+      { "id": 1, "service": "cash", "status": "idle" },
+      { "id": 2, "service": "account", "status": "idle" },
+      { "id": 3, "service": "loan", "status": "idle" }
+    ],
+    "o3": [
+      { "id": 1, "service": "cash", "status": "idle" },
+      { "id": 2, "service": "account", "status": "idle" },
+      { "id": 3, "service": "loan", "status": "idle" }
+    ]
+  },
+  "tokens": [
+    {
+      "id": "T-001",
+      "user_email": "rohan.k@example.com",
+      "org_id": "o1",
+      "service": "cash",
+      "number": 1,
+      "status": "waiting",
+      "position": 1,
+      "eta_minutes": 0,
+      "counter": null,
+      "joined_at": "2026-12-18T15:25:00.000Z"
+    },
+    {
+      "id": "T-002",
+      "user_email": "sneha.p@example.com",
+      "org_id": "o1",
+      "service": "cash",
+      "number": 2,
+      "status": "waiting",
+      "position": 2,
+      "eta_minutes": 3,
+      "counter": null,
+      "joined_at": "2026-12-18T15:28:00.000Z"
+    },
+    {
+      "id": "T-003",
+      "user_email": "kabir.v@example.com",
+      "org_id": "o1",
+      "service": "cash",
+      "number": 3,
+      "status": "waiting",
+      "position": 3,
+      "eta_minutes": 6,
+      "counter": null,
+      "joined_at": "2026-12-18T15:31:00.000Z"
+    },
+    {
+      "id": "T-004",
+      "user_email": "neha.j@example.com",
+      "org_id": "o1",
+      "service": "cash",
+      "number": 4,
+      "status": "waiting",
+      "position": 4,
+      "eta_minutes": 9,
+      "counter": null,
+      "joined_at": "2026-12-18T15:34:00.000Z"
+    },
+    {
+      "id": "T-005",
+      "user_email": "vikash.r@example.com",
+      "org_id": "o1",
+      "service": "cash",
+      "number": 5,
+      "status": "waiting",
+      "position": 5,
+      "eta_minutes": 12,
+      "counter": null,
+      "joined_at": "2026-12-18T15:37:00.000Z"
+    },
+    {
+      "id": "T-006",
+      "user_email": "meera.n@example.com",
+      "org_id": "o1",
+      "service": "account",
+      "number": 6,
+      "status": "waiting",
+      "position": 1,
+      "eta_minutes": 0,
+      "counter": null,
+      "joined_at": "2026-12-18T15:35:00.000Z"
+    },
+    {
+      "id": "T-007",
+      "user_email": "arjun.d@example.com",
+      "org_id": "o1",
+      "service": "loan",
+      "number": 7,
+      "status": "waiting",
+      "position": 1,
+      "eta_minutes": 0,
+      "counter": null,
+      "joined_at": "2026-12-18T15:36:00.000Z"
+    }
+  ],
+  "nextNumber": 8
+}

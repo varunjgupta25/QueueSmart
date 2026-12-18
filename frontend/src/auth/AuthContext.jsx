@@ -2,14 +2,27 @@ import { createContext, useCallback, useContext, useMemo, useState } from 'react
 
 const TOKEN_KEY = 'queuesmart_token';
 const USER_KEY = 'queuesmart_user';
+const TAB_TOKEN_KEY = 'queuesmart_tab_token';
+const TAB_USER_KEY = 'queuesmart_tab_user';
 const PENDING_EMAIL_KEY = 'queuesmart_pending_email';
 
 function readStoredAuth() {
   try {
+    const tabToken = sessionStorage.getItem(TAB_TOKEN_KEY);
+    const rawTabUser = sessionStorage.getItem(TAB_USER_KEY);
+    if (tabToken && rawTabUser) {
+      const tabUser = JSON.parse(rawTabUser);
+      if (tabUser?.email && tabUser?.role) {
+        return { token: tabToken, user: tabUser };
+      }
+    }
+
     const token = localStorage.getItem(TOKEN_KEY);
     const rawUser = localStorage.getItem(USER_KEY);
     const user = rawUser ? JSON.parse(rawUser) : null;
     if (token && user && user.email && user.role) {
+      sessionStorage.setItem(TAB_TOKEN_KEY, token);
+      sessionStorage.setItem(TAB_USER_KEY, JSON.stringify(user));
       return { token, user };
     }
   } catch {
@@ -54,6 +67,8 @@ export function AuthProvider({ children }) {
     try {
       localStorage.setItem(TOKEN_KEY, token);
       localStorage.setItem(USER_KEY, JSON.stringify(user));
+      sessionStorage.setItem(TAB_TOKEN_KEY, token);
+      sessionStorage.setItem(TAB_USER_KEY, JSON.stringify(user));
       sessionStorage.removeItem(PENDING_EMAIL_KEY);
     } catch {
       // Ignore storage errors
@@ -66,6 +81,8 @@ export function AuthProvider({ children }) {
     try {
       localStorage.removeItem(TOKEN_KEY);
       localStorage.removeItem(USER_KEY);
+      sessionStorage.removeItem(TAB_TOKEN_KEY);
+      sessionStorage.removeItem(TAB_USER_KEY);
       sessionStorage.removeItem(PENDING_EMAIL_KEY);
     } catch {
       // Ignore storage errors
