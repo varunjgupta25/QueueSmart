@@ -11,11 +11,17 @@ import {
   mockJoinQueue,
   mockLeaveQueue,
   mockSkipToken,
-  mockSubscribeQueue,
 } from './mockQueueStore';
+import {
+  closeAllRealtime,
+  setRealtimeResyncHandler,
+  subscribeConnectionStatus,
+  subscribeEvents,
+  subscribeQueue,
+} from './realtime';
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const API_BASE_URL = (import.meta.env.VITE_API_URL || 'http://localhost:8000').replace(/\/$/, '');
+const API_BASE_URL = (import.meta.env?.VITE_API_URL || 'http://localhost:8000').replace(/\/$/, '');
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -188,7 +194,7 @@ export async function completeToken(counterId, orgIdHint) {
   });
 }
 
-// TEMP: mock-only helper for Phase 2 counter selection; remove/replace when backend counter endpoint is added.
+// TEMP: mock-only helper for Phase 2/3 counter selection; remove/replace when backend counter endpoint is added.
 export async function getCounters(orgId) {
   if (USE_MOCKS) {
     await delay(150);
@@ -197,10 +203,17 @@ export async function getCounters(orgId) {
   return apiRequest(`/api/orgs/${encodeURIComponent(orgId)}/counters`);
 }
 
-// TEMP: mock-only live subscription helper; Phase 3 replaces the internals with the real WebSocket.
-export function subscribeQueue(orgId, service, callback) {
-  if (USE_MOCKS) {
-    return mockSubscribeQueue(orgId, service, callback);
-  }
-  return () => {};
-}
+setRealtimeResyncHandler(async (orgId) => {
+  const [myToken, services] = await Promise.all([
+    getMyToken().catch(() => null),
+    getServices(orgId).catch(() => null),
+  ]);
+  return { myToken, services };
+});
+
+export {
+  closeAllRealtime,
+  subscribeConnectionStatus,
+  subscribeEvents,
+  subscribeQueue,
+};
