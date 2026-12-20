@@ -1,12 +1,14 @@
-// TEMP: in-memory + localStorage/BroadcastChannel fake queue store for Phase 2 mocks.
+// TEMP: in-memory + localStorage/BroadcastChannel fake queue store for Phase 2/3 mocks.
 // Components must NEVER import this module directly; always go through src/api/index.js.
 import seedData from '../mocks/queue.json';
 
 const STORAGE_KEY = 'queuesmart_mock_queue_v1';
 const CHANNEL_NAME = 'queuesmart_mock_queue_sync';
 
-const listeners = new Set();
+const queueListeners = new Set();
+const orgEventListeners = new Set();
 let channel = null;
+let lastKnownTokensById = new Map();
 
 function getChannel() {
   if (typeof BroadcastChannel === 'undefined') return null;
@@ -14,7 +16,7 @@ function getChannel() {
     channel = new BroadcastChannel(CHANNEL_NAME);
     channel.onmessage = (event) => {
       if (event?.data?.type === 'QUEUE_CHANGED') {
-        notifyListeners(event.data.orgId, event.data.service);
+        emitUpdatesForChange(event.data.orgId, event.data.service);
       }
     };
   }
@@ -82,8 +84,12 @@ function readState() {
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed.tokens) && typeof parsed.nextNumber === 'number') {
+        const normalized = recomputeQueue(parsed.tokens);
+        if (lastKnownTokensById.size === 0) {
+          normalized.forEach((t) => lastKnownTokensById.set(t.id, t));
+        }
         return {
-          tokens: recomputeQueue(parsed.tokens),
+          tokens: normalized,
           nextNumber: parsed.nextNumber,
         };
       }
@@ -93,6 +99,7 @@ function readState() {
   }
   const initial = cloneSeed();
   initial.tokens = recomputeQueue(initial.tokens);
+  initial.tokens.forEach((t) => lastKnownTokensById.set(t.id, t));
   writeState(initial, null, null, false);
   return initial;
 }
@@ -108,7 +115,7 @@ function writeState(state, changedOrgId, changedService, broadcast = true) {
     // Ignore storage quota issues
   }
   if (broadcast) {
-    notifyListeners(changedOrgId, changedService);
+    emitUpdatesForChange(changedOrgId, changedService);
     const ch = getChannel();
     if (ch) {
       ch.postMessage({
@@ -121,30 +128,100 @@ function writeState(state, changedOrgId, changedService, broadcast = true) {
   return normalized;
 }
 
-function notifyListeners(changedOrgId, changedService) {
+function isNearTurn(tok) {
+  return (
+    tok.status === 'waiting' &&
+    ((typeof tok.position === 'number' && tok.position > 0 && tok.position <= 3) ||
+      (typeof tok.eta_minutes === 'number' && tok.eta_minutes <= 10))
+  );
+}
+
+function emitOrgEvent(orgId, payload) {
+  for (const listener of orgEventListeners) {
+    if (!orgId || listener.orgId === orgId) {
+      listener.callback(payload);
+    }
+  }
+}
+
+function emitUpdatesForChange(changedOrgId, changedService) {
   const state = readState();
-  for (const listener of listeners) {
-    if (
-      (!changedOrgId || listener.orgId === changedOrgId) &&
-      (!changedService || listener.service === changedService)
-    ) {
-      const scopedTokens = state.tokens.filter(
-        (t) => t.org_id === listener.orgId && t.service === listener.service
-      );
-      listener.callback({
-        event: 'queue_update',
-        service: listener.service,
-        tokens: scopedTokens,
+  const prevSnapshot = lastKnownTokensById;
+  const nextSnapshot = new Map();
+  state.tokens.forEach((t) => nextSnapshot.set(t.id, t));
+
+  const servicesToEmit = new Set();
+  for (const tok of state.tokens) {
+    if ((!changedOrgId || tok.org_id === changedOrgId) && (!changedService || tok.service === changedService)) {
+      servicesToEmit.add(`${tok.org_id}::${tok.service}`);
+    }
+  }
+  if (changedOrgId && changedService) {
+    servicesToEmit.add(`${changedOrgId}::${changedService}`);
+  }
+
+  for (const key of servicesToEmit) {
+    const [orgId, service] = key.split('::');
+    const scopedTokens = state.tokens.filter(
+      (t) => t.org_id === orgId && t.service === service
+    );
+    const queuePayload = {
+      event: 'queue_update',
+      service,
+      tokens: scopedTokens,
+    };
+
+    emitOrgEvent(orgId, queuePayload);
+
+    for (const listener of queueListeners) {
+      if (listener.orgId === orgId && listener.service === service) {
+        listener.callback(queuePayload);
+      }
+    }
+  }
+
+  for (const tok of state.tokens) {
+    if (changedOrgId && tok.org_id !== changedOrgId) continue;
+    const prev = prevSnapshot.get(tok.id);
+    if (!prev) {
+      if (isNearTurn(tok)) {
+        emitOrgEvent(tok.org_id, {
+          event: 'your_turn_soon',
+          token_id: tok.id,
+          eta_minutes: tok.eta_minutes,
+        });
+      }
+      continue;
+    }
+
+    if (prev.status !== 'called' && tok.status === 'called') {
+      emitOrgEvent(tok.org_id, {
+        event: 'called',
+        token_id: tok.id,
+        counter: tok.counter,
+      });
+    } else if (prev.status !== 'skipped' && tok.status === 'skipped') {
+      emitOrgEvent(tok.org_id, {
+        event: 'skipped',
+        token_id: tok.id,
+      });
+    } else if (!isNearTurn(prev) && isNearTurn(tok)) {
+      emitOrgEvent(tok.org_id, {
+        event: 'your_turn_soon',
+        token_id: tok.id,
+        eta_minutes: tok.eta_minutes,
       });
     }
   }
+
+  lastKnownTokensById = nextSnapshot;
 }
 
 if (typeof window !== 'undefined') {
   getChannel();
   window.addEventListener('storage', (event) => {
     if (event.key === STORAGE_KEY) {
-      notifyListeners(null, null);
+      emitUpdatesForChange(null, null);
     }
   });
 }
@@ -276,7 +353,6 @@ function resolveCounter(counterId) {
   return null;
 }
 
-// TEMP: resolves counter within a specific org when counter IDs overlap across orgs
 function findCounterInOrg(orgId, counterId) {
   const list = seedData.counters[orgId] || [];
   return list.find((c) => c.id === Number(counterId)) || null;
@@ -384,21 +460,45 @@ export function mockCompleteToken(counterId, orgIdHint = 'o1') {
   return transitionActiveCounterToken(counterId, 'done', orgIdHint);
 }
 
-export function mockSubscribeQueue(orgId, service, callback) {
-  const entry = { orgId, service, callback };
-  listeners.add(entry);
+export function getMockServiceTokens(orgId, service) {
+  const state = readState();
+  return state.tokens.filter((t) => t.org_id === orgId && t.service === service);
+}
+
+export function subscribeMockOrgEvents(orgId, callback) {
+  const entry = { orgId, callback };
+  orgEventListeners.add(entry);
+
+  callback({ event: 'hello', org: orgId });
 
   const state = readState();
-  const scopedTokens = state.tokens.filter(
-    (t) => t.org_id === orgId && t.service === service
-  );
+  for (const service of seedData.serviceCatalog) {
+    const scopedTokens = state.tokens.filter(
+      (t) => t.org_id === orgId && t.service === service
+    );
+    callback({
+      event: 'queue_update',
+      service,
+      tokens: scopedTokens,
+    });
+  }
+
+  return () => {
+    orgEventListeners.delete(entry);
+  };
+}
+
+export function mockSubscribeQueue(orgId, service, callback) {
+  const entry = { orgId, service, callback };
+  queueListeners.add(entry);
+
   callback({
     event: 'queue_update',
     service,
-    tokens: scopedTokens,
+    tokens: getMockServiceTokens(orgId, service),
   });
 
   return () => {
-    listeners.delete(entry);
+    queueListeners.delete(entry);
   };
 }

@@ -7,15 +7,36 @@ import {
   joinQueue,
   leaveQueue,
   skipToken,
+  subscribeEvents,
   subscribeQueue,
 } from '../../api';
 import { useAuth } from '../../auth/AuthContext';
 import { AlertBanner } from '../../components/AlertBanner';
 import { CircularProgress } from '../../components/CircularProgress';
-import { LiveBadge } from '../../components/LiveBadge';
+import { ConnectionBadge } from '../../components/ConnectionBadge';
 import { Navbar } from '../../components/Navbar';
 import { TokenCard } from '../../components/TokenCard';
 import { getServiceLabel } from '../../utils/formatters';
+
+const STATUS_RANK = {
+  waiting: 1,
+  called: 2,
+  serving: 2,
+  skipped: 3,
+  done: 3,
+};
+
+function mergeTokenForward(prevToken, nextToken) {
+  if (!prevToken) return nextToken;
+  if (!nextToken || nextToken.id !== prevToken.id) return prevToken;
+  const prevRank = STATUS_RANK[prevToken.status] ?? 0;
+  const nextRank = STATUS_RANK[nextToken.status] ?? 0;
+  if (nextRank < prevRank) {
+    // Ignore out-of-order stale updates that would regress token lifecycle
+    return prevToken;
+  }
+  return { ...prevToken, ...nextToken };
+}
 
 function playAlertChime() {
   try {
@@ -50,6 +71,7 @@ export function UserLiveTokenPage() {
   const [errorMessage, setErrorMessage] = useState('');
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [countdownSeconds, setCountdownSeconds] = useState(120);
+  const [turnSoonAlert, setTurnSoonAlert] = useState(null); // { eta_minutes } | null
 
   const almostNotifiedRef = useRef(false);
   const calledNotifiedRef = useRef(false);
@@ -83,20 +105,80 @@ export function UserLiveTokenPage() {
   useEffect(() => {
     if (!tokenId || !tokenOrgId || !tokenService) return undefined;
 
-    const unsubscribe = subscribeQueue(tokenOrgId, tokenService, ({ tokens }) => {
-      const updated = tokens.find((t) => t.id === tokenId);
-      if (updated) {
-        setToken(updated);
+    const unsubscribeQueue = subscribeQueue(tokenOrgId, tokenService, ({ tokens }) => {
+      // Privacy rule: extract ONLY the current user's own token; ignore all other users' details.
+      const ownUpdate = tokens.find((t) => t.id === tokenId);
+      if (ownUpdate) {
+        setToken((prev) => mergeTokenForward(prev, {
+          id: ownUpdate.id,
+          org_id: ownUpdate.org_id,
+          service: ownUpdate.service,
+          number: ownUpdate.number,
+          status: ownUpdate.status,
+          position: ownUpdate.position,
+          eta_minutes: ownUpdate.eta_minutes,
+          counter: ownUpdate.counter,
+          joined_at: ownUpdate.joined_at,
+        }));
       }
     });
 
-    return () => unsubscribe();
+    const unsubscribeEvents = subscribeEvents(tokenOrgId, (evt) => {
+      if (evt.event === 'resync') {
+        if (evt.myToken && evt.myToken.id === tokenId) {
+          setToken((prev) => mergeTokenForward(prev, evt.myToken));
+        }
+        return;
+      }
+
+      if (evt.token_id !== tokenId) {
+        return;
+      }
+
+      if (evt.event === 'your_turn_soon') {
+        setTurnSoonAlert({ eta_minutes: evt.eta_minutes });
+        setToken((prev) => {
+          if (!prev || prev.status !== 'waiting') return prev;
+          return {
+            ...prev,
+            eta_minutes: typeof evt.eta_minutes === 'number' ? evt.eta_minutes : prev.eta_minutes,
+          };
+        });
+      } else if (evt.event === 'called') {
+        setTurnSoonAlert(null);
+        setToken((prev) =>
+          mergeTokenForward(prev, {
+            id: tokenId,
+            status: 'called',
+            counter: evt.counter ?? prev?.counter ?? 1,
+            position: 0,
+            eta_minutes: 0,
+          })
+        );
+      } else if (evt.event === 'skipped') {
+        setTurnSoonAlert(null);
+        setToken((prev) =>
+          mergeTokenForward(prev, {
+            id: tokenId,
+            status: 'skipped',
+            position: null,
+            eta_minutes: 0,
+          })
+        );
+      }
+    });
+
+    return () => {
+      unsubscribeQueue();
+      unsubscribeEvents();
+    };
   }, [tokenId, tokenOrgId, tokenService]);
 
   const isAlmostTurn = Boolean(
     token &&
       token.status === 'waiting' &&
-      ((typeof token.position === 'number' && token.position > 0 && token.position <= 3) ||
+      (turnSoonAlert !== null ||
+        (typeof token.position === 'number' && token.position > 0 && token.position <= 3) ||
         (typeof token.eta_minutes === 'number' && token.eta_minutes <= 10))
   );
 
@@ -172,6 +254,7 @@ export function UserLiveTokenPage() {
       almostNotifiedRef.current = false;
       calledNotifiedRef.current = false;
       countdownExpiredRef.current = false;
+      setTurnSoonAlert(null);
       setToken(nextToken);
     } catch (err) {
       setErrorMessage(err?.error || err?.message || 'Unable to rejoin queue.');
@@ -239,6 +322,10 @@ export function UserLiveTokenPage() {
       <div className="min-h-screen bg-success text-on-primary font-body">
         <main className="min-h-screen w-full max-w-[390px] mx-auto px-md py-xl flex flex-col justify-center gap-lg">
           <article className="bg-surface border border-border rounded-lg p-lg shadow-sm flex flex-col items-center text-center gap-lg text-on-surface">
+            <div className="w-full flex justify-end">
+              <ConnectionBadge orgId={token.org_id} />
+            </div>
+
             <div
               className="w-14 h-14 rounded-full bg-success text-on-primary flex items-center justify-center"
               aria-hidden="true"
@@ -367,6 +454,8 @@ export function UserLiveTokenPage() {
     );
   }
 
+  const etaForBanner = turnSoonAlert?.eta_minutes ?? token.eta_minutes;
+
   return (
     <div className="min-h-screen bg-background text-on-surface font-body">
       <div className="min-h-screen w-full max-w-[390px] mx-auto flex flex-col">
@@ -387,7 +476,7 @@ export function UserLiveTokenPage() {
                 <p className="font-body text-body-md text-muted">Live queue updates</p>
               </div>
             </div>
-            <LiveBadge ariaLabel="Live queue connection active" />
+            <ConnectionBadge orgId={token.org_id} />
           </header>
 
           {isAlmostTurn && (
@@ -396,7 +485,7 @@ export function UserLiveTokenPage() {
               title="Almost your turn"
               message={`You are ${
                 token.position === 1 ? 'next in line' : `#${token.position} in line`
-              } (~${token.eta_minutes} min). Please head toward the counter.`}
+              } (~${etaForBanner} min). Please head toward the counter.`}
               action={
                 <button
                   type="button"

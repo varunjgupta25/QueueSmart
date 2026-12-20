@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useMemo, useState } from 'react';
+import { closeAllRealtime } from '../api';
 
 const TOKEN_KEY = 'queuesmart_token';
 const USER_KEY = 'queuesmart_user';
@@ -76,6 +77,7 @@ export function AuthProvider({ children }) {
   }, []);
 
   const logout = useCallback(() => {
+    closeAllRealtime();
     setAuth({ token: null, user: null });
     setPendingEmailState('');
     try {

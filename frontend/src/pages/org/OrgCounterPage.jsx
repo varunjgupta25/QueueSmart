@@ -6,10 +6,12 @@ import {
   getCounters,
   getOrgs,
   skipToken,
+  subscribeEvents,
   subscribeQueue,
 } from '../../api';
 import { useAuth } from '../../auth/AuthContext';
 import { AlertBanner } from '../../components/AlertBanner';
+import { ConnectionBadge } from '../../components/ConnectionBadge';
 import { CounterPanel } from '../../components/CounterPanel';
 import { Navbar } from '../../components/Navbar';
 import { QueueList } from '../../components/QueueList';
@@ -97,11 +99,36 @@ export function OrgCounterPage() {
   useEffect(() => {
     if (!selectedOrgId || !selectedService) return undefined;
     setLoadingQueue(true);
-    const unsubscribe = subscribeQueue(selectedOrgId, selectedService, ({ tokens }) => {
+
+    const unsubscribeQueue = subscribeQueue(selectedOrgId, selectedService, ({ tokens }) => {
       setQueueTokens(tokens);
       setLoadingQueue(false);
     });
-    return () => unsubscribe();
+
+    const unsubscribeEvents = subscribeEvents(selectedOrgId, (evt) => {
+      if (evt.event === 'called') {
+        setQueueTokens((prev) =>
+          prev.map((t) =>
+            t.id === evt.token_id
+              ? { ...t, status: 'called', counter: evt.counter, position: 0, eta_minutes: 0 }
+              : t
+          )
+        );
+      } else if (evt.event === 'skipped') {
+        setQueueTokens((prev) =>
+          prev.map((t) =>
+            t.id === evt.token_id ? { ...t, status: 'skipped', position: null, eta_minutes: 0 } : t
+          )
+        );
+      } else if (evt.event === 'hello') {
+        setLoadingQueue(false);
+      }
+    });
+
+    return () => {
+      unsubscribeQueue();
+      unsubscribeEvents();
+    };
   }, [selectedOrgId, selectedService]);
 
   const activeToken =
@@ -218,13 +245,14 @@ export function OrgCounterPage() {
             </label>
           </div>
 
-          {selectedCounter && (
-            <div className="flex items-center gap-sm">
+          <div className="flex items-center gap-sm">
+            {selectedCounter && (
               <span className="inline-flex items-center px-md py-xs rounded-full bg-primary-soft text-primary font-label text-label-md">
                 Counter {selectedCounter.id} · {getServiceLabel(selectedCounter.service)}
               </span>
-            </div>
-          )}
+            )}
+            <ConnectionBadge orgId={selectedOrgId} />
+          </div>
         </section>
 
         {/* Main 3-Column Counter Layout */}

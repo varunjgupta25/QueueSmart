@@ -6,11 +6,12 @@ import {
   getOrgs,
   getServices,
   joinQueue,
+  subscribeEvents,
   subscribeQueue,
 } from '../../api';
 import { useAuth } from '../../auth/AuthContext';
 import { AlertBanner } from '../../components/AlertBanner';
-import { LiveBadge } from '../../components/LiveBadge';
+import { ConnectionBadge } from '../../components/ConnectionBadge';
 import { Navbar } from '../../components/Navbar';
 import { ServiceCard } from '../../components/ServiceCard';
 import { StatusBadge } from '../../components/StatusBadge';
@@ -66,24 +67,36 @@ export function UserBranchServicePage() {
         if (active) setLoadingServices(false);
       });
 
-    const unsubs = ['cash', 'account', 'loan'].map((svc) =>
-      subscribeQueue(selectedOrgId, svc, () => {
-        getServices(selectedOrgId)
-          .then((list) => {
-            if (active) setServices(list);
-          })
-          .catch(() => {});
-        getMyToken()
-          .then((tok) => {
-            if (active) setActiveToken(tok);
-          })
-          .catch(() => {});
+    const serviceSubs = ['cash', 'account', 'loan'].map((svc) =>
+      subscribeQueue(selectedOrgId, svc, ({ tokens }) => {
+        if (!active) return;
+        const waitingCount = tokens.filter((t) => t.status === 'waiting').length;
+        setServices((prev) =>
+          prev.map((item) =>
+            item.service === svc
+              ? { ...item, waiting: waitingCount, eta_minutes: waitingCount * 3 }
+              : item
+          )
+        );
       })
     );
 
+    const unsubEvents = subscribeEvents(selectedOrgId, (evt) => {
+      if (!active) return;
+      if (evt.event === 'resync') {
+        if (Array.isArray(evt.services)) {
+          setServices(evt.services);
+        }
+        if ('myToken' in evt) {
+          setActiveToken(evt.myToken);
+        }
+      }
+    });
+
     return () => {
       active = false;
-      unsubs.forEach((unsub) => unsub());
+      serviceSubs.forEach((unsub) => unsub());
+      unsubEvents();
     };
   }, [selectedOrgId]);
 
@@ -165,7 +178,7 @@ export function UserBranchServicePage() {
                 Selected branch
               </label>
               <div className="flex items-center gap-xs">
-                <LiveBadge />
+                <ConnectionBadge orgId={selectedOrgId} />
                 <StatusBadge status="open" />
               </div>
             </div>
