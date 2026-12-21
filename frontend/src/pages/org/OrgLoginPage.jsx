@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Link, Navigate, useNavigate } from 'react-router-dom';
 import { requestOtp, verifyOtp } from '../../api';
+import { getErrorMessage } from '../../api/errorMessages';
 import { useAuth } from '../../auth/AuthContext';
 import { AlertBanner } from '../../components/AlertBanner';
 import { BrandMark } from '../../components/BrandMark';
@@ -52,7 +53,7 @@ export function OrgLoginPage() {
       setSeconds(30);
       setStep('otp');
     } catch (err) {
-      setErrorMessage(err?.error || err?.message || 'Unable to send OTP. Please try again.');
+      setErrorMessage(getErrorMessage(err, 'Unable to send OTP. Please try again.'));
     } finally {
       setSubmitting(false);
     }
@@ -83,7 +84,7 @@ export function OrgLoginPage() {
       login(result);
       navigate('/org', { replace: true });
     } catch (err) {
-      setErrorMessage(err?.error || err?.message || 'Invalid OTP. Please try again.');
+      setErrorMessage(getErrorMessage(err, 'Invalid OTP. Please try again.'));
       setOtp('');
     } finally {
       setSubmitting(false);
@@ -101,7 +102,7 @@ export function OrgLoginPage() {
       setOtp('');
       setInfoMessage(`A new 6-digit code was sent to ${email}.`);
     } catch (err) {
-      setErrorMessage(err?.error || err?.message || 'Could not resend OTP.');
+      setErrorMessage(getErrorMessage(err, 'Could not resend OTP.'));
     } finally {
       setResending(false);
     }
