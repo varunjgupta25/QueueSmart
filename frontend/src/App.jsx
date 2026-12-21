@@ -4,6 +4,7 @@ import { ProtectedRoute } from './auth/ProtectedRoute';
 import { LoginPage } from './pages/LoginPage';
 import { VerifyOtpPage } from './pages/VerifyOtpPage';
 import { UserBranchServicePage } from './pages/user/UserBranchServicePage';
+import { UserCheckInPage } from './pages/user/UserCheckInPage';
 import { UserLiveTokenPage } from './pages/user/UserLiveTokenPage';
 import { OrgLoginPage } from './pages/org/OrgLoginPage';
 import { OrgCounterPage } from './pages/org/OrgCounterPage';
@@ -22,6 +23,14 @@ export default function App() {
             element={
               <ProtectedRoute requiredRole="user" loginPath="/login">
                 <UserBranchServicePage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/user/checkin"
+            element={
+              <ProtectedRoute requiredRole="user" loginPath="/login">
+                <UserCheckInPage />
               </ProtectedRoute>
             }
           />

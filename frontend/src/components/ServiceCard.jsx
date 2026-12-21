@@ -1,4 +1,4 @@
-import { Banknote, Landmark, UserPlus } from 'lucide-react';
+import { Banknote, ChevronRight, Landmark, UserPlus } from 'lucide-react';
 import { getServiceCountersLabel, getServiceLabel, SERVICE_METADATA } from '../utils/formatters';
 import { StatusBadge } from './StatusBadge';
 
@@ -18,14 +18,15 @@ export function ServiceCard({
   service,
   waiting = 0,
   etaMinutes = 0,
-  joining = false,
   disabled = false,
+  onSelect,
   onJoin,
 }) {
   const iconName = SERVICE_METADATA[service]?.icon || 'banknote';
   const Icon = SERVICE_ICONS[iconName] || Banknote;
   const label = getServiceLabel(service);
   const countersLabel = getServiceCountersLabel(service);
+  const handleSelect = onSelect || onJoin;
 
   return (
     <article className="bg-surface border border-border rounded-lg p-md shadow-sm flex flex-col gap-sm">
@@ -44,21 +45,19 @@ export function ServiceCard({
             </p>
           </div>
         </div>
-        <StatusBadge
-          tone={getEtaTone(etaMinutes)}
-          label={`~${etaMinutes} min`}
-        />
+        <StatusBadge tone={getEtaTone(etaMinutes)} label={`~${etaMinutes} min`} />
       </div>
 
       <div className="flex items-center justify-between gap-sm pt-sm border-t border-border">
         <span className="font-body text-body-md text-muted">{countersLabel}</span>
         <button
           type="button"
-          onClick={() => onJoin?.(service)}
-          disabled={disabled || joining}
-          className="inline-flex items-center justify-center h-[44px] px-md rounded-md bg-primary text-on-primary font-label text-label-md hover:opacity-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 transition-opacity duration-state-change disabled:bg-disabled disabled:text-on-disabled disabled:cursor-not-allowed"
+          onClick={() => handleSelect?.(service)}
+          disabled={disabled}
+          className="inline-flex items-center justify-center gap-xs h-[44px] px-md rounded-md bg-primary text-on-primary font-label text-label-md hover:opacity-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 transition-opacity duration-state-change disabled:bg-disabled disabled:text-on-disabled disabled:cursor-not-allowed"
         >
-          {joining ? 'Joining...' : 'Join queue'}
+          <span>Check in</span>
+          <ChevronRight className="w-4 h-4" aria-hidden="true" />
         </button>
       </div>
     </article>
