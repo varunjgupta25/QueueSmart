@@ -5,16 +5,17 @@ import {
   getMyToken,
   getOrgs,
   getServices,
-  joinQueue,
   subscribeEvents,
   subscribeQueue,
 } from '../../api';
+import { getErrorMessage } from '../../api/errorMessages';
 import { useAuth } from '../../auth/AuthContext';
 import { AlertBanner } from '../../components/AlertBanner';
 import { ConnectionBadge } from '../../components/ConnectionBadge';
 import { Navbar } from '../../components/Navbar';
 import { ServiceCard } from '../../components/ServiceCard';
 import { StatusBadge } from '../../components/StatusBadge';
+import { unlockAlertAudio } from '../../utils/alerts';
 
 export function UserBranchServicePage() {
   const { user, logout } = useAuth();
@@ -27,7 +28,6 @@ export function UserBranchServicePage() {
 
   const [loadingOrgs, setLoadingOrgs] = useState(true);
   const [loadingServices, setLoadingServices] = useState(false);
-  const [joiningService, setJoiningService] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
 
   const loadInitial = useCallback(async () => {
@@ -41,7 +41,7 @@ export function UserBranchServicePage() {
         setSelectedOrgId((prev) => prev || orgList[0].id);
       }
     } catch (err) {
-      setErrorMessage(err?.error || err?.message || 'Could not load branches.');
+      setErrorMessage(getErrorMessage(err, 'Could not load branches.'));
     } finally {
       setLoadingOrgs(false);
     }
@@ -61,7 +61,7 @@ export function UserBranchServicePage() {
         if (active) setServices(list);
       })
       .catch((err) => {
-        if (active) setErrorMessage(err?.error || err?.message || 'Could not load services.');
+        if (active) setErrorMessage(getErrorMessage(err, 'Could not load services.'));
       })
       .finally(() => {
         if (active) setLoadingServices(false);
@@ -100,24 +100,17 @@ export function UserBranchServicePage() {
     };
   }, [selectedOrgId]);
 
-  const handleJoin = async (service) => {
-    if (joiningService) return;
-    setJoiningService(service);
-    setErrorMessage('');
-    try {
-      await joinQueue({
-        org_id: selectedOrgId,
-        service,
-        lat: 0,
-        lng: 0,
-        qr_token: '',
-      });
+  const handleSelectService = (service) => {
+    unlockAlertAudio();
+    if (activeToken) {
       navigate('/user/token');
-    } catch (err) {
-      setErrorMessage(err?.error || err?.message || 'Unable to join queue.');
-    } finally {
-      setJoiningService('');
+      return;
     }
+    navigate(
+      `/user/checkin?org=${encodeURIComponent(selectedOrgId)}&service=${encodeURIComponent(
+        service
+      )}`
+    );
   };
 
   const handleLogout = () => {
@@ -213,7 +206,7 @@ export function UserBranchServicePage() {
             <div className="flex flex-col gap-xs">
               <h1 className="font-headline text-headline-md text-on-surface">Choose a service</h1>
               <p className="font-body text-body-md text-muted">
-                Wait times update live based on people ahead of you.
+                Pick a service, verify your distance at the branch, and scan the entrance QR.
               </p>
             </div>
 
@@ -238,9 +231,7 @@ export function UserBranchServicePage() {
                     service={svc.service}
                     waiting={svc.waiting}
                     etaMinutes={svc.eta_minutes}
-                    joining={joiningService === svc.service}
-                    disabled={Boolean(joiningService)}
-                    onJoin={handleJoin}
+                    onSelect={handleSelectService}
                   />
                 ))}
               </div>

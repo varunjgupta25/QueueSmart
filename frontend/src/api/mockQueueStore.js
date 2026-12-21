@@ -1,6 +1,7 @@
-// TEMP: in-memory + localStorage/BroadcastChannel fake queue store for Phase 2/3 mocks.
+// TEMP: in-memory + localStorage/BroadcastChannel fake queue store for Phase 2-4 mocks.
 // Components must NEVER import this module directly; always go through src/api/index.js.
 import seedData from '../mocks/queue.json';
+import { haversineMeters } from '../utils/geo';
 
 const STORAGE_KEY = 'queuesmart_mock_queue_v1';
 const CHANNEL_NAME = 'queuesmart_mock_queue_sync';
@@ -152,7 +153,10 @@ function emitUpdatesForChange(changedOrgId, changedService) {
 
   const servicesToEmit = new Set();
   for (const tok of state.tokens) {
-    if ((!changedOrgId || tok.org_id === changedOrgId) && (!changedService || tok.service === changedService)) {
+    if (
+      (!changedOrgId || tok.org_id === changedOrgId) &&
+      (!changedService || tok.service === changedService)
+    ) {
       servicesToEmit.add(`${tok.org_id}::${tok.service}`);
     }
   }
@@ -270,9 +274,9 @@ export function mockGetServices(orgId) {
   });
 }
 
-export function mockJoinQueue({ org_id, service }) {
-  const orgExists = seedData.orgs.some((o) => o.id === org_id);
-  if (!orgExists) {
+export function mockJoinQueue({ org_id, service, lat, lng, qr_token }) {
+  const org = seedData.orgs.find((o) => o.id === org_id);
+  if (!org) {
     throw { error: 'Organization not found', code: 'ORG_NOT_FOUND' };
   }
   if (!seedData.serviceCatalog.includes(service)) {
@@ -287,6 +291,28 @@ export function mockJoinQueue({ org_id, service }) {
   );
   if (existingActive) {
     throw { error: 'You are already in a queue', code: 'ALREADY_IN_QUEUE' };
+  }
+
+  // TEMP: mock geofence check using org radius_m (authoritative check moves to backend Phase 4)
+  if (
+    typeof lat !== 'number' ||
+    typeof lng !== 'number' ||
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lng)
+  ) {
+    throw { error: 'Outside branch radius', code: 'OUT_OF_RANGE' };
+  }
+  const distanceMeters = haversineMeters(lat, lng, org.lat, org.lng);
+  if (distanceMeters > org.radius_m) {
+    throw { error: 'Outside branch radius', code: 'OUT_OF_RANGE' };
+  }
+
+  // TEMP: mock QR verification ("QS-DEMO-QR" succeeds; "QS-DEMO-EXPIRED" simulates expired QR)
+  if (qr_token === 'QS-DEMO-EXPIRED') {
+    throw { error: 'QR expired', code: 'EXPIRED_QR' };
+  }
+  if (qr_token !== 'QS-DEMO-QR') {
+    throw { error: 'Invalid QR', code: 'INVALID_QR' };
   }
 
   const number = state.nextNumber;

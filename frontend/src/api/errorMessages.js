@@ -26,12 +26,29 @@ const ERROR_MESSAGES = {
   },
   NETWORK_ERROR: () =>
     'Unable to reach the server. Please check your connection and try again.',
+  ALREADY_IN_QUEUE: () => 'You already have an active token in the queue.',
+  // TEMP: OUT_OF_RANGE and INVALID_QR messages align with Phase 4 mock & backend phase 4
+  OUT_OF_RANGE: () =>
+    'You appear to be outside the branch check-in radius. Move closer and try again.',
+  INVALID_QR: () =>
+    'Invalid entrance QR code. Please scan the branch entrance display again.',
+  EXPIRED_QR: () => 'QR expired, scan the screen again.',
+  ORG_NOT_FOUND: () => 'Selected branch was not found. Please pick another branch.',
+  SERVICE_NOT_FOUND: () => 'Selected service is unavailable right now.',
+  NOT_IN_QUEUE: () => 'No active queue token was found.',
 };
 
-export function getErrorMessage(err, fallback = 'Request failed. Please try again.') {
+export function getErrorMessage(
+  err,
+  fallback = 'Request failed. Please try again.',
+  { useFallbackOnUnknown = false } = {}
+) {
   const code = err?.code;
   if (code && code in ERROR_MESSAGES) {
     return ERROR_MESSAGES[code](err);
+  }
+  if (useFallbackOnUnknown) {
+    return fallback;
   }
   return err?.error || err?.message || fallback;
 }

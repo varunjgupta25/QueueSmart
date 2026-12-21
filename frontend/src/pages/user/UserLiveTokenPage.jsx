@@ -4,18 +4,20 @@ import { ArrowLeft, Check, RotateCcw, Ticket, Volume2, VolumeX } from 'lucide-re
 import {
   getMyToken,
   getOrgs,
-  joinQueue,
   leaveQueue,
   skipToken,
   subscribeEvents,
   subscribeQueue,
 } from '../../api';
+import { getErrorMessage } from '../../api/errorMessages';
 import { useAuth } from '../../auth/AuthContext';
 import { AlertBanner } from '../../components/AlertBanner';
 import { CircularProgress } from '../../components/CircularProgress';
 import { ConnectionBadge } from '../../components/ConnectionBadge';
 import { Navbar } from '../../components/Navbar';
 import { TokenCard } from '../../components/TokenCard';
+import { useWakeLock } from '../../hooks/useWakeLock';
+import { playQueueAlertSound, triggerCallVibration } from '../../utils/alerts';
 import { getServiceLabel } from '../../utils/formatters';
 
 const STATUS_RANK = {
@@ -32,31 +34,9 @@ function mergeTokenForward(prevToken, nextToken) {
   const prevRank = STATUS_RANK[prevToken.status] ?? 0;
   const nextRank = STATUS_RANK[nextToken.status] ?? 0;
   if (nextRank < prevRank) {
-    // Ignore out-of-order stale updates that would regress token lifecycle
     return prevToken;
   }
   return { ...prevToken, ...nextToken };
-}
-
-function playAlertChime() {
-  try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(660, ctx.currentTime);
-    osc.frequency.setValueAtTime(880, ctx.currentTime + 0.12);
-    gain.gain.setValueAtTime(0.08, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.36);
-  } catch {
-    // Ignore audio context blocks when user hasn't interacted yet
-  }
 }
 
 export function UserLiveTokenPage() {
@@ -67,15 +47,19 @@ export function UserLiveTokenPage() {
   const [orgName, setOrgName] = useState('');
   const [loading, setLoading] = useState(true);
   const [leaving, setLeaving] = useState(false);
-  const [rejoining, setRejoining] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [countdownSeconds, setCountdownSeconds] = useState(120);
-  const [turnSoonAlert, setTurnSoonAlert] = useState(null); // { eta_minutes } | null
+  const [turnSoonAlert, setTurnSoonAlert] = useState(null);
 
   const almostNotifiedRef = useRef(false);
   const calledNotifiedRef = useRef(false);
   const countdownExpiredRef = useRef(false);
+
+  const hasActiveWakeLock = Boolean(
+    token && (token.status === 'waiting' || token.status === 'called' || token.status === 'serving')
+  );
+  useWakeLock(hasActiveWakeLock);
 
   const loadToken = useCallback(async () => {
     setLoading(true);
@@ -88,7 +72,7 @@ export function UserLiveTokenPage() {
         setOrgName(matchedOrg?.name || 'QueueSmart Branch');
       }
     } catch (err) {
-      setErrorMessage(err?.error || err?.message || 'Unable to load your token.');
+      setErrorMessage(getErrorMessage(err, 'Unable to load your token.'));
     } finally {
       setLoading(false);
     }
@@ -109,17 +93,19 @@ export function UserLiveTokenPage() {
       // Privacy rule: extract ONLY the current user's own token; ignore all other users' details.
       const ownUpdate = tokens.find((t) => t.id === tokenId);
       if (ownUpdate) {
-        setToken((prev) => mergeTokenForward(prev, {
-          id: ownUpdate.id,
-          org_id: ownUpdate.org_id,
-          service: ownUpdate.service,
-          number: ownUpdate.number,
-          status: ownUpdate.status,
-          position: ownUpdate.position,
-          eta_minutes: ownUpdate.eta_minutes,
-          counter: ownUpdate.counter,
-          joined_at: ownUpdate.joined_at,
-        }));
+        setToken((prev) =>
+          mergeTokenForward(prev, {
+            id: ownUpdate.id,
+            org_id: ownUpdate.org_id,
+            service: ownUpdate.service,
+            number: ownUpdate.number,
+            status: ownUpdate.status,
+            position: ownUpdate.position,
+            eta_minutes: ownUpdate.eta_minutes,
+            counter: ownUpdate.counter,
+            joined_at: ownUpdate.joined_at,
+          })
+        );
       }
     });
 
@@ -186,7 +172,7 @@ export function UserLiveTokenPage() {
     if (isAlmostTurn && !almostNotifiedRef.current) {
       almostNotifiedRef.current = true;
       if (soundEnabled) {
-        playAlertChime();
+        playQueueAlertSound('soon');
       }
     } else if (!isAlmostTurn) {
       almostNotifiedRef.current = false;
@@ -200,8 +186,9 @@ export function UserLiveTokenPage() {
         countdownExpiredRef.current = false;
         setCountdownSeconds(120);
         if (soundEnabled) {
-          playAlertChime();
+          playQueueAlertSound('called');
         }
+        triggerCallVibration();
       }
     } else {
       calledNotifiedRef.current = false;
@@ -233,33 +220,9 @@ export function UserLiveTokenPage() {
       await leaveQueue();
       navigate('/user', { replace: true });
     } catch (err) {
-      setErrorMessage(err?.error || err?.message || 'Could not leave the queue.');
+      setErrorMessage(getErrorMessage(err, 'Could not leave the queue.'));
     } finally {
       setLeaving(false);
-    }
-  };
-
-  const handleRejoin = async () => {
-    if (!token || rejoining) return;
-    setRejoining(true);
-    setErrorMessage('');
-    try {
-      const nextToken = await joinQueue({
-        org_id: token.org_id,
-        service: token.service,
-        lat: 0,
-        lng: 0,
-        qr_token: '',
-      });
-      almostNotifiedRef.current = false;
-      calledNotifiedRef.current = false;
-      countdownExpiredRef.current = false;
-      setTurnSoonAlert(null);
-      setToken(nextToken);
-    } catch (err) {
-      setErrorMessage(err?.error || err?.message || 'Unable to rejoin queue.');
-    } finally {
-      setRejoining(false);
     }
   };
 
@@ -298,7 +261,7 @@ export function UserLiveTokenPage() {
                   No active token
                 </h1>
                 <p className="font-body text-body-md text-muted">
-                  Pick a branch and service to join the virtual queue.
+                  Pick a branch and service to check in at the entrance.
                 </p>
               </div>
               <Link
@@ -398,18 +361,18 @@ export function UserLiveTokenPage() {
               <div className="flex flex-col gap-xs">
                 <h1 className="font-headline text-headline-md text-danger">You were skipped</h1>
                 <p className="font-body text-body-md text-muted text-pretty">
-                  Token {token.id} ({getServiceLabel(token.service)}) missed its turn window. Rejoin
-                  to get a new spot in line.
+                  Token {token.id} ({getServiceLabel(token.service)}) missed its turn window. Check
+                  in again at the branch entrance to rejoin.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={handleRejoin}
-                disabled={rejoining}
-                className="inline-flex items-center justify-center w-full h-[48px] px-lg rounded-md bg-primary text-on-primary font-label text-label-lg hover:opacity-95 disabled:opacity-60"
+              <Link
+                to={`/user/checkin?org=${encodeURIComponent(token.org_id)}&service=${encodeURIComponent(
+                  token.service
+                )}`}
+                className="inline-flex items-center justify-center w-full h-[48px] px-lg rounded-md bg-primary text-on-primary font-label text-label-lg hover:opacity-95"
               >
-                {rejoining ? 'Rejoining...' : 'Rejoin queue'}
-              </button>
+                Rejoin queue
+              </Link>
               <Link
                 to="/user"
                 className="inline-flex items-center justify-center min-h-[44px] px-md text-primary font-label text-label-md hover:underline"
