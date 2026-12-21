@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link, Navigate, useNavigate } from 'react-router-dom';
 import { ArrowLeft } from 'lucide-react';
 import { requestOtp, verifyOtp } from '../api';
+import { getErrorMessage } from '../api/errorMessages';
 import { useAuth } from '../auth/AuthContext';
 import { AlertBanner } from '../components/AlertBanner';
 import { OtpInput } from '../components/OtpInput';
@@ -49,7 +50,7 @@ export function VerifyOtpPage() {
       login(result);
       navigate(result.user.role === 'staff' ? '/org' : '/user', { replace: true });
     } catch (err) {
-      setErrorMessage(err?.error || err?.message || 'Invalid OTP. Please try again.');
+      setErrorMessage(getErrorMessage(err, 'Invalid OTP. Please try again.'));
       setOtp('');
     } finally {
       setVerifying(false);
@@ -67,7 +68,7 @@ export function VerifyOtpPage() {
       setOtp('');
       setInfoMessage(`A new 6-digit code was sent to ${pendingEmail}.`);
     } catch (err) {
-      setErrorMessage(err?.error || err?.message || 'Could not resend OTP.');
+      setErrorMessage(getErrorMessage(err, 'Could not resend OTP.'));
     } finally {
       setResending(false);
     }

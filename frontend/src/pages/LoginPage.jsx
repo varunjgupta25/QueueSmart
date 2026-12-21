@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Link, Navigate, useNavigate } from 'react-router-dom';
 import { requestOtp } from '../api';
+import { getErrorMessage } from '../api/errorMessages';
 import { useAuth } from '../auth/AuthContext';
 import { AlertBanner } from '../components/AlertBanner';
 import { BrandMark } from '../components/BrandMark';
@@ -35,7 +36,7 @@ export function LoginPage() {
       setPendingEmail(trimmed);
       navigate('/verify');
     } catch (err) {
-      setErrorMessage(err?.error || err?.message || 'Unable to send OTP. Please try again.');
+      setErrorMessage(getErrorMessage(err, 'Unable to send OTP. Please try again.'));
     } finally {
       setSubmitting(false);
     }
