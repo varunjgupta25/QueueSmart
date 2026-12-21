@@ -71,34 +71,47 @@ export async function verifyOtp(email, otp) {
   });
 }
 
-// TEMP: real call lands in backend phase 1
 export async function getOrgs() {
-  await delay(180);
-  return mockGetOrgs();
+  if (USE_MOCKS) {
+    await delay(180);
+    return mockGetOrgs();
+  }
+  return request('/api/orgs');
 }
 
-// TEMP: real call lands in backend phase 1
 export async function getServices(orgId) {
-  await delay(180);
-  return mockGetServices(orgId);
+  if (USE_MOCKS) {
+    await delay(180);
+    return mockGetServices(orgId);
+  }
+  return request(`/api/orgs/${encodeURIComponent(orgId)}/services`);
 }
 
-// TEMP: real call lands in backend phase 1
 export async function joinQueue({ org_id, service, lat = 0, lng = 0, qr_token = '' }) {
-  await delay(250);
-  return mockJoinQueue({ org_id, service, lat, lng, qr_token });
+  if (USE_MOCKS) {
+    await delay(250);
+    return mockJoinQueue({ org_id, service, lat, lng, qr_token });
+  }
+  return request('/api/queue/join', {
+    method: 'POST',
+    body: JSON.stringify({ org_id, service, lat, lng, qr_token }),
+  });
 }
 
-// TEMP: real call lands in backend phase 1
 export async function getMyToken() {
-  await delay(150);
-  return mockGetMyToken();
+  if (USE_MOCKS) {
+    await delay(150);
+    return mockGetMyToken();
+  }
+  return request('/api/queue/me');
 }
 
-// TEMP: real call lands in backend phase 1
 export async function leaveQueue() {
-  await delay(200);
-  return mockLeaveQueue();
+  if (USE_MOCKS) {
+    await delay(200);
+    return mockLeaveQueue();
+  }
+  return request('/api/queue/leave', { method: 'POST' });
 }
 
 // TEMP: real call lands in backend phase 2
