@@ -47,6 +47,12 @@ class ServiceSummaryResponse(BaseModel):
     eta_minutes: int
 
 
+class CounterResponse(BaseModel):
+    id: str
+    service: str
+    status: Literal["idle", "busy", "closed"]
+
+
 class JoinQueueRequest(BaseModel):
     org_id: str = Field(..., min_length=1)
     service: str = Field(..., min_length=1)

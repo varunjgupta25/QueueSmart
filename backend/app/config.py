@@ -10,6 +10,12 @@ ENV_FILE = BACKEND_DIR / ".env"
 load_dotenv(ENV_FILE)
 
 
+GRACE_SECONDS = 120
+ETA_WINDOW = 20
+DEFAULT_SERVICE_SECONDS = 180
+SWEEP_INTERVAL_SECONDS = 5
+
+
 class Settings(BaseSettings):
     client_url: str = "http://localhost:5173"
     firebase_project_id: str | None = None
