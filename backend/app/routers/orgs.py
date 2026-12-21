@@ -2,10 +2,10 @@ from typing import Any
 
 from fastapi import APIRouter, Depends
 
-from app.deps import get_current_user, get_repo
-from app.errors import ApiError
+from app.deps import get_current_user, get_repo, require_staff
+from app.engine import queue_engine
 from app.repo import QueueRepository
-from app.schemas import OrgResponse, ServiceSummaryResponse
+from app.schemas import CounterResponse, OrgResponse, ServiceSummaryResponse
 
 router = APIRouter(prefix="/api/orgs", tags=["orgs"])
 
@@ -35,32 +35,15 @@ def list_org_services(
     _current_user: dict[str, Any] = Depends(get_current_user),
     repo: QueueRepository = Depends(get_repo),
 ) -> list[ServiceSummaryResponse]:
-    org = repo.get_org(org_id)
-    if org is None:
-        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+    summaries = queue_engine.get_org_services(repo, org_id)
+    return [ServiceSummaryResponse(**item) for item in summaries]
 
-    counters = repo.list_counters_for_org(org_id)
-    services: list[str] = []
-    for counter in counters:
-        service_name = counter.get("service")
-        if service_name and service_name not in services:
-            services.append(service_name)
 
-    tokens = repo.list_tokens_for_org(org_id)
-    summaries: list[ServiceSummaryResponse] = []
-    for service_name in services:
-        waiting = sum(
-            1
-            for token in tokens
-            if token.get("service") == service_name and token.get("status") == "waiting"
-        )
-        # Placeholder: replaced by the rolling-average ETA in Phase 2
-        eta_minutes = waiting * 3
-        summaries.append(
-            ServiceSummaryResponse(
-                service=service_name,
-                waiting=waiting,
-                eta_minutes=eta_minutes,
-            )
-        )
-    return summaries
+@router.get("/{org_id}/counters", response_model=list[CounterResponse])
+def list_org_counters(
+    org_id: str,
+    _staff_user: dict[str, Any] = Depends(require_staff),
+    repo: QueueRepository = Depends(get_repo),
+) -> list[CounterResponse]:
+    counters = queue_engine.get_org_counters(repo, org_id)
+    return [CounterResponse(**item) for item in counters]

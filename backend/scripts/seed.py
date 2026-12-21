@@ -23,19 +23,22 @@ SEED_COUNTERS = [
         "id": "counter-mumbai-cash-1",
         "org_id": SEED_ORG["id"],
         "service": "cash",
-        "status": "open",
+        "status": "idle",
+        "current_token_id": None,
     },
     {
         "id": "counter-mumbai-loan-1",
         "org_id": SEED_ORG["id"],
         "service": "loan",
-        "status": "open",
+        "status": "idle",
+        "current_token_id": None,
     },
     {
         "id": "counter-mumbai-kyc-1",
         "org_id": SEED_ORG["id"],
         "service": "kyc",
-        "status": "open",
+        "status": "idle",
+        "current_token_id": None,
     },
 ]
 
