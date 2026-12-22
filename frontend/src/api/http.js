@@ -1,5 +1,53 @@
 const API_BASE_URL = (import.meta.env?.VITE_API_URL || 'http://localhost:8000').replace(/\/$/, '');
 
+const AUTH_EXEMPT_PATHS = new Set(['/api/auth/request-otp', '/api/auth/verify-otp']);
+const SESSION_EXPIRED_KEY = 'queuesmart_session_expired';
+const SESSION_EXPIRED_MSG = 'Session expired. Please sign in again.';
+
+let unauthorizedHandler = null;
+
+export function setUnauthorizedHandler(handler) {
+  unauthorizedHandler = handler;
+}
+
+export function consumeSessionExpiredMessage() {
+  try {
+    const msg = sessionStorage.getItem(SESSION_EXPIRED_KEY) || '';
+    if (msg) {
+      sessionStorage.removeItem(SESSION_EXPIRED_KEY);
+    }
+    return msg;
+  } catch {
+    return '';
+  }
+}
+
+export function handleUnauthorized() {
+  const isOrgArea =
+    typeof window !== 'undefined' && window.location.pathname.startsWith('/org');
+  const targetLogin = isOrgArea ? '/org/login' : '/login';
+
+  try {
+    localStorage.removeItem('queuesmart_token');
+    localStorage.removeItem('queuesmart_user');
+    sessionStorage.removeItem('queuesmart_tab_token');
+    sessionStorage.removeItem('queuesmart_tab_user');
+    sessionStorage.removeItem('queuesmart_pending_email');
+    sessionStorage.setItem(SESSION_EXPIRED_KEY, SESSION_EXPIRED_MSG);
+  } catch {
+    // Ignore storage errors
+  }
+
+  if (typeof unauthorizedHandler === 'function') {
+    unauthorizedHandler(targetLogin);
+    return;
+  }
+
+  if (typeof window !== 'undefined' && window.location.pathname !== targetLogin) {
+    window.location.replace(targetLogin);
+  }
+}
+
 function getStoredToken() {
   try {
     return (
@@ -38,6 +86,11 @@ export async function request(path, options = {}) {
     response = await fetch(`${API_BASE_URL}${path}`, fetchOptions);
   } catch {
     throw { error: 'Network error', code: 'NETWORK_ERROR' };
+  }
+
+  if (response.status === 401 && !AUTH_EXEMPT_PATHS.has(path)) {
+    handleUnauthorized();
+    throw { error: SESSION_EXPIRED_MSG, code: 'SESSION_EXPIRED' };
   }
 
   let data = null;

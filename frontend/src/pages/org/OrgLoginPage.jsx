@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link, Navigate, useNavigate } from 'react-router-dom';
 import { requestOtp, verifyOtp } from '../../api';
 import { getErrorMessage } from '../../api/errorMessages';
+import { consumeSessionExpiredMessage } from '../../api/http';
 import { useAuth } from '../../auth/AuthContext';
 import { AlertBanner } from '../../components/AlertBanner';
 import { BrandMark } from '../../components/BrandMark';
@@ -18,7 +19,7 @@ export function OrgLoginPage() {
   const [submitting, setSubmitting] = useState(false);
   const [resending, setResending] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
-  const [infoMessage, setInfoMessage] = useState('');
+  const [infoMessage, setInfoMessage] = useState(() => consumeSessionExpiredMessage());
   const navigate = useNavigate();
 
   useEffect(() => {
@@ -262,7 +263,7 @@ export function OrgLoginPage() {
               </form>
             )}
 
-            <AlertBanner variant="success" message={infoMessage} />
+            <AlertBanner variant="info" message={infoMessage} />
             <AlertBanner variant="error" title="Staff sign-in error" message={errorMessage} />
           </div>
         </section>

@@ -8,6 +8,8 @@ import { UserCheckInPage } from './pages/user/UserCheckInPage';
 import { UserLiveTokenPage } from './pages/user/UserLiveTokenPage';
 import { OrgLoginPage } from './pages/org/OrgLoginPage';
 import { OrgCounterPage } from './pages/org/OrgCounterPage';
+import { OrgEntranceQrPage } from './pages/org/OrgEntranceQrPage';
+import { OrgDashboardPage } from './pages/org/OrgDashboardPage';
 
 export default function App() {
   return (
@@ -53,10 +55,34 @@ export default function App() {
 
           <Route path="/org/login" element={<OrgLoginPage />} />
           <Route
-            path="/org/*"
+            path="/org"
             element={
               <ProtectedRoute requiredRole="staff" loginPath="/org/login">
                 <OrgCounterPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/org/entrance-qr"
+            element={
+              <ProtectedRoute requiredRole="staff" loginPath="/org/login">
+                <OrgEntranceQrPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/org/dashboard"
+            element={
+              <ProtectedRoute requiredRole="staff" loginPath="/org/login">
+                <OrgDashboardPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/org/*"
+            element={
+              <ProtectedRoute requiredRole="staff" loginPath="/org/login">
+                <Navigate to="/org" replace />
               </ProtectedRoute>
             }
           />

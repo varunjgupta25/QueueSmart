@@ -1,5 +1,10 @@
 import { useState } from 'react';
-import { formatExpectedTurn, getOrdinal, getServiceLabel } from '../utils/formatters';
+import {
+  formatExpectedTurn,
+  formatTokenNumber,
+  getOrdinal,
+  getServiceLabel,
+} from '../utils/formatters';
 import { StatusBadge } from './StatusBadge';
 
 export function TokenCard({ token, leaving = false, onLeave }) {
@@ -7,6 +12,7 @@ export function TokenCard({ token, leaving = false, onLeave }) {
 
   if (!token) return null;
 
+  const displayToken = formatTokenNumber(token);
   const progressPct =
     typeof token.position === 'number' && token.position > 0
       ? Math.max(15, Math.min(95, 100 - (token.position - 1) * 14))
@@ -17,7 +23,7 @@ export function TokenCard({ token, leaving = false, onLeave }) {
       <span className="font-label text-label-md text-muted">Your token number</span>
 
       <p className="font-display text-display-lg text-on-surface tabular-nums tracking-tight">
-        {token.id}
+        {displayToken}
       </p>
 
       <p className="font-title text-title-md text-on-surface">
@@ -74,7 +80,7 @@ export function TokenCard({ token, leaving = false, onLeave }) {
           ) : (
             <div className="w-full p-sm rounded-md bg-background border border-danger/30 flex flex-col gap-sm">
               <p className="font-body text-body-md text-on-surface">
-                Are you sure you want to give up token {token.id}?
+                Are you sure you want to give up token {displayToken}?
               </p>
               <div className="flex items-center gap-xs">
                 <button

@@ -16,6 +16,7 @@ import { Navbar } from '../../components/Navbar';
 import { ServiceCard } from '../../components/ServiceCard';
 import { StatusBadge } from '../../components/StatusBadge';
 import { unlockAlertAudio } from '../../utils/alerts';
+import { formatTokenNumber } from '../../utils/formatters';
 
 export function UserBranchServicePage() {
   const { user, logout } = useAuth();
@@ -130,7 +131,7 @@ export function UserBranchServicePage() {
                 <Ticket className="w-5 h-5 text-primary shrink-0" aria-hidden="true" />
                 <div className="min-w-0">
                   <p className="font-label text-label-md text-on-surface">
-                    Active token: {activeToken.id}
+                    Active token: {formatTokenNumber(activeToken)}
                   </p>
                   <p className="font-body text-body-md text-muted truncate">
                     Status: {activeToken.status}

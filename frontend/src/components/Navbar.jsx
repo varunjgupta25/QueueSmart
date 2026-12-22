@@ -1,30 +1,60 @@
 import { LogOut } from 'lucide-react';
+import { NavLink } from 'react-router-dom';
 import { BrandMark } from './BrandMark';
 
-export function Navbar({ user, onLogout, subtitle = 'QueueSmart', desktop = false }) {
+export function Navbar({
+  user,
+  onLogout,
+  subtitle = 'QueueSmart',
+  desktop = false,
+  navLinks = [],
+}) {
   return (
     <header
       className={`bg-surface border-b border-border ${
         desktop ? 'px-xl py-md' : 'px-md py-sm'
       } flex flex-wrap items-center justify-between gap-sm`}
     >
-      <div className="flex items-center gap-sm min-w-0">
-        <div
-          className={`${
-            desktop ? 'w-9 h-9 rounded-md' : 'w-8 h-8 rounded-sm'
-          } bg-primary flex items-center justify-center text-on-primary shrink-0`}
-          aria-hidden="true"
-        >
-          <BrandMark size={desktop ? 20 : 18} />
+      <div className="flex flex-wrap items-center gap-md min-w-0">
+        <div className="flex items-center gap-sm min-w-0">
+          <div
+            className={`${
+              desktop ? 'w-9 h-9 rounded-md' : 'w-8 h-8 rounded-sm'
+            } bg-primary flex items-center justify-center text-on-primary shrink-0`}
+            aria-hidden="true"
+          >
+            <BrandMark size={desktop ? 20 : 18} />
+          </div>
+          <div className="flex flex-col min-w-0">
+            <span className="font-label text-label-lg text-on-surface truncate">
+              {subtitle}
+            </span>
+            {user?.email && (
+              <span className="font-body text-body-md text-muted truncate">{user.email}</span>
+            )}
+          </div>
         </div>
-        <div className="flex flex-col min-w-0">
-          <span className="font-label text-label-lg text-on-surface truncate">
-            {subtitle}
-          </span>
-          {user?.email && (
-            <span className="font-body text-body-md text-muted truncate">{user.email}</span>
-          )}
-        </div>
+
+        {navLinks.length > 0 && (
+          <nav aria-label="Staff navigation" className="flex items-center gap-xs">
+            {navLinks.map((item) => (
+              <NavLink
+                key={item.to}
+                to={item.to}
+                end={item.end}
+                className={({ isActive }) =>
+                  `inline-flex items-center h-[38px] px-md rounded-md font-label text-label-md transition-colors duration-state-change whitespace-nowrap ${
+                    isActive
+                      ? 'bg-primary-soft text-primary'
+                      : 'text-muted hover:text-on-surface hover:bg-background'
+                  }`
+                }
+              >
+                {item.label}
+              </NavLink>
+            ))}
+          </nav>
+        )}
       </div>
 
       <div className="flex items-center gap-sm shrink-0">

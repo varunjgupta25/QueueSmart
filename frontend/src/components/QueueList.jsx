@@ -1,6 +1,10 @@
+import {
+  formatMinutesSince,
+  formatTokenNumber,
+  getServiceLabel,
+} from '../utils/formatters';
 import { LiveBadge } from './LiveBadge';
 import { StatusBadge } from './StatusBadge';
-import { formatMinutesSince, getServiceLabel } from '../utils/formatters';
 
 export function QueueList({ tokens = [], service, loading = false }) {
   const waitingTokens = tokens
@@ -49,7 +53,7 @@ export function QueueList({ tokens = [], service, loading = false }) {
               >
                 <div className="min-w-0">
                   <p className="font-label text-label-lg text-on-surface tabular-nums">
-                    {item.id}
+                    {formatTokenNumber(item)}
                   </p>
                   <p
                     className={`font-body text-body-md truncate ${
