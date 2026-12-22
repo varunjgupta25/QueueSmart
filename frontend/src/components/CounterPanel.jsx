@@ -1,5 +1,11 @@
-import { ArrowRight, Check, SkipForward, UserCheck } from 'lucide-react';
-import { formatMinutesSince, getServiceLabel } from '../utils/formatters';
+import { useEffect, useState } from 'react';
+import { ArrowRight, Check, Clock, SkipForward, UserCheck } from 'lucide-react';
+import { GRACE_SECONDS } from '../config';
+import {
+  formatMinutesSince,
+  formatTokenNumber,
+  getServiceLabel,
+} from '../utils/formatters';
 import { StatusBadge } from './StatusBadge';
 
 export function CounterPanel({
@@ -11,12 +17,36 @@ export function CounterPanel({
   onSkip,
   onComplete,
 }) {
+  const [graceRemaining, setGraceRemaining] = useState(GRACE_SECONDS);
+
+  const activeTokenId = activeToken?.id || null;
+  const activeStatus = activeToken?.status || null;
+
+  useEffect(() => {
+    if (activeStatus !== 'called' || !activeTokenId) {
+      setGraceRemaining(GRACE_SECONDS);
+      return undefined;
+    }
+
+    setGraceRemaining(GRACE_SECONDS);
+    const timer = setInterval(() => {
+      setGraceRemaining((prev) => Math.max(0, prev - 1));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [activeTokenId, activeStatus]);
+
   if (!counter) return null;
 
   const hasActive = Boolean(
     activeToken && (activeToken.status === 'called' || activeToken.status === 'serving')
   );
+  const canCallNext = !hasActive && counter.status !== 'closed';
+  const canSkip = Boolean(activeToken && activeToken.status === 'called');
+  const canComplete = hasActive;
   const busy = Boolean(actionLoading);
+
+  const graceMins = Math.floor(graceRemaining / 60);
+  const graceSecs = String(graceRemaining % 60).padStart(2, '0');
 
   if (!hasActive) {
     return (
@@ -33,7 +63,7 @@ export function CounterPanel({
           </h2>
           <p className="font-body text-body-md text-muted">
             {nextWaitingToken
-              ? `Token ${nextWaitingToken.id} (${nextWaitingToken.user_email}) is next in line.`
+              ? `Token ${formatTokenNumber(nextWaitingToken)} (${nextWaitingToken.user_email}) is next in line.`
               : `No customers waiting for ${getServiceLabel(counter.service)}.`}
           </p>
         </div>
@@ -42,7 +72,7 @@ export function CounterPanel({
           <button
             type="button"
             onClick={onCallNext}
-            disabled={hasActive || busy}
+            disabled={!canCallNext || busy}
             className="inline-flex items-center justify-center gap-xs h-[44px] px-lg rounded-md bg-primary text-on-primary hover:opacity-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 transition-opacity duration-state-change disabled:bg-disabled disabled:text-on-disabled disabled:cursor-not-allowed"
           >
             <ArrowRight className="w-5 h-5" aria-hidden="true" />
@@ -54,7 +84,7 @@ export function CounterPanel({
           <button
             type="button"
             onClick={onSkip}
-            disabled={!hasActive || busy}
+            disabled={!canSkip || busy}
             className="inline-flex items-center justify-center gap-xs h-[44px] px-lg rounded-md bg-surface text-primary border border-primary hover:bg-primary-soft disabled:bg-disabled disabled:text-on-disabled disabled:border-border disabled:cursor-not-allowed"
           >
             <SkipForward className="w-5 h-5" aria-hidden="true" />
@@ -64,7 +94,7 @@ export function CounterPanel({
           <button
             type="button"
             onClick={onComplete}
-            disabled={!hasActive || busy}
+            disabled={!canComplete || busy}
             className="inline-flex items-center justify-center gap-xs h-[44px] px-lg rounded-md bg-success text-on-primary hover:opacity-95 disabled:bg-disabled disabled:text-on-disabled disabled:cursor-not-allowed"
           >
             <Check className="w-5 h-5" aria-hidden="true" />
@@ -84,15 +114,31 @@ export function CounterPanel({
           </span>
           <StatusBadge status={activeToken.status} />
         </div>
-        <span className="font-body text-body-md text-muted tabular-nums">
-          Waited {formatMinutesSince(activeToken.joined_at)}
-        </span>
+        <div className="flex items-center gap-sm">
+          {activeToken.status === 'called' && (
+            <span
+              className={`inline-flex items-center gap-xs px-sm py-xs rounded-full border font-label text-label-md tabular-nums ${
+                graceRemaining <= 30
+                  ? 'border-danger/40 text-danger bg-surface'
+                  : 'border-warning/40 text-warning bg-surface'
+              }`}
+            >
+              <Clock className="w-4 h-4" aria-hidden="true" />
+              <span>
+                Grace {graceMins}:{graceSecs}
+              </span>
+            </span>
+          )}
+          <span className="font-body text-body-md text-muted tabular-nums">
+            Waited {formatMinutesSince(activeToken.joined_at)}
+          </span>
+        </div>
       </header>
 
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-md py-md border-y border-border">
         <div className="min-w-0">
           <p className="font-display text-display-lg text-on-surface tabular-nums">
-            {activeToken.id}
+            {formatTokenNumber(activeToken)}
           </p>
           <p className="font-headline text-headline-md text-on-surface mt-xs truncate">
             {activeToken.user_email}
@@ -112,7 +158,7 @@ export function CounterPanel({
         <button
           type="button"
           onClick={onCallNext}
-          disabled={hasActive || busy}
+          disabled={!canCallNext || busy}
           className="inline-flex items-center justify-center gap-xs h-[44px] px-lg rounded-md bg-primary text-on-primary hover:opacity-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 transition-opacity duration-state-change disabled:bg-disabled disabled:text-on-disabled disabled:cursor-not-allowed"
         >
           <ArrowRight className="w-5 h-5" aria-hidden="true" />
@@ -122,7 +168,7 @@ export function CounterPanel({
         <button
           type="button"
           onClick={onSkip}
-          disabled={!hasActive || busy}
+          disabled={!canSkip || busy}
           className="inline-flex items-center justify-center gap-xs h-[44px] px-lg rounded-md bg-surface text-primary border border-primary hover:bg-primary-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 transition-colors duration-state-change disabled:bg-disabled disabled:text-on-disabled disabled:border-border disabled:cursor-not-allowed"
         >
           <SkipForward className="w-5 h-5" aria-hidden="true" />
@@ -134,7 +180,7 @@ export function CounterPanel({
         <button
           type="button"
           onClick={onComplete}
-          disabled={!hasActive || busy}
+          disabled={!canComplete || busy}
           className="inline-flex items-center justify-center gap-xs h-[44px] px-lg rounded-md bg-success text-on-primary hover:opacity-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-success focus-visible:ring-offset-2 transition-opacity duration-state-change ml-auto disabled:bg-disabled disabled:text-on-disabled disabled:cursor-not-allowed"
         >
           <Check className="w-5 h-5" aria-hidden="true" />

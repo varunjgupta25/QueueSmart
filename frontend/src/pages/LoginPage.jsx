@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link, Navigate, useNavigate } from 'react-router-dom';
 import { requestOtp } from '../api';
 import { getErrorMessage } from '../api/errorMessages';
+import { consumeSessionExpiredMessage } from '../api/http';
 import { useAuth } from '../auth/AuthContext';
 import { AlertBanner } from '../components/AlertBanner';
 import { BrandMark } from '../components/BrandMark';
@@ -13,6 +14,7 @@ export function LoginPage() {
   const [email, setEmail] = useState(pendingEmail || '');
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
+  const [sessionNotice] = useState(() => consumeSessionExpiredMessage());
   const navigate = useNavigate();
 
   if (isAuthenticated) {
@@ -67,6 +69,8 @@ export function LoginPage() {
           {/* Login Card */}
           <section aria-label="Sign in with email">
             <div className="bg-surface border border-border rounded-lg p-lg shadow-sm flex flex-col gap-lg">
+              <AlertBanner variant="info" title="Session expired" message={sessionNotice} />
+
               <form className="flex flex-col gap-md" onSubmit={handleSubmit} noValidate>
                 <label className="flex flex-col gap-xs">
                   <span className="font-label text-label-md text-on-surface">Email address</span>

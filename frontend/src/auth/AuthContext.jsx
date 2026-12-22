@@ -1,5 +1,6 @@
-import { createContext, useCallback, useContext, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { closeAllRealtime } from '../api';
+import { setUnauthorizedHandler } from '../api/http';
 
 const TOKEN_KEY = 'queuesmart_token';
 const USER_KEY = 'queuesmart_user';
@@ -90,6 +91,13 @@ export function AuthProvider({ children }) {
       // Ignore storage errors
     }
   }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      logout();
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [logout]);
 
   const value = useMemo(
     () => ({

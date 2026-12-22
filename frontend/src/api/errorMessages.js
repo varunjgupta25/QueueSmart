@@ -26,6 +26,7 @@ const ERROR_MESSAGES = {
   },
   NETWORK_ERROR: () =>
     'Unable to reach the server. Please check your connection and try again.',
+  SESSION_EXPIRED: () => 'Session expired. Please sign in again.',
   ALREADY_IN_QUEUE: () => 'You already have an active token in the queue.',
   // TEMP: OUT_OF_RANGE and INVALID_QR messages align with Phase 4 mock & backend phase 4
   OUT_OF_RANGE: () =>
@@ -36,6 +37,13 @@ const ERROR_MESSAGES = {
   ORG_NOT_FOUND: () => 'Selected branch was not found. Please pick another branch.',
   SERVICE_NOT_FOUND: () => 'Selected service is unavailable right now.',
   NOT_IN_QUEUE: () => 'No active queue token was found.',
+  QUEUE_EMPTY: () => 'No customers are currently waiting in this queue.',
+  COUNTER_BUSY: () => 'Finish or skip the current token before calling the next one.',
+  COUNTER_CLOSED: () => 'This counter is currently closed.',
+  NO_TOKEN_AT_COUNTER: () => 'There is no active token at this counter.',
+  NO_ACTIVE_TOKEN: () => 'There is no active token at this counter.',
+  INVALID_TRANSITION: () => 'That action is not allowed for the token’s current status.',
+  COUNTER_NOT_FOUND: () => 'Selected counter could not be found.',
 };
 
 export function getErrorMessage(

@@ -16,9 +16,10 @@ import { CircularProgress } from '../../components/CircularProgress';
 import { ConnectionBadge } from '../../components/ConnectionBadge';
 import { Navbar } from '../../components/Navbar';
 import { TokenCard } from '../../components/TokenCard';
+import { GRACE_SECONDS } from '../../config';
 import { useWakeLock } from '../../hooks/useWakeLock';
 import { playQueueAlertSound, triggerCallVibration } from '../../utils/alerts';
-import { getServiceLabel } from '../../utils/formatters';
+import { formatTokenNumber, getServiceLabel } from '../../utils/formatters';
 
 const STATUS_RANK = {
   waiting: 1,
@@ -49,7 +50,7 @@ export function UserLiveTokenPage() {
   const [leaving, setLeaving] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
   const [soundEnabled, setSoundEnabled] = useState(true);
-  const [countdownSeconds, setCountdownSeconds] = useState(120);
+  const [countdownSeconds, setCountdownSeconds] = useState(GRACE_SECONDS);
   const [turnSoonAlert, setTurnSoonAlert] = useState(null);
 
   const almostNotifiedRef = useRef(false);
@@ -136,7 +137,7 @@ export function UserLiveTokenPage() {
           mergeTokenForward(prev, {
             id: tokenId,
             status: 'called',
-            counter: evt.counter ?? prev?.counter ?? 1,
+            counter: evt.counter ?? prev?.counter ?? '1',
             position: 0,
             eta_minutes: 0,
           })
@@ -184,7 +185,7 @@ export function UserLiveTokenPage() {
       if (!calledNotifiedRef.current) {
         calledNotifiedRef.current = true;
         countdownExpiredRef.current = false;
-        setCountdownSeconds(120);
+        setCountdownSeconds(GRACE_SECONDS);
         if (soundEnabled) {
           playQueueAlertSound('called');
         }
@@ -277,6 +278,8 @@ export function UserLiveTokenPage() {
     );
   }
 
+  const displayToken = formatTokenNumber(token);
+
   if (token.status === 'called' || token.status === 'serving') {
     const mins = Math.floor(countdownSeconds / 60);
     const secs = String(countdownSeconds % 60).padStart(2, '0');
@@ -306,7 +309,7 @@ export function UserLiveTokenPage() {
             <div className="w-full py-md px-lg rounded-md bg-background border border-border">
               <p className="font-body text-body-md text-muted mb-xs">Token</p>
               <p className="font-display text-display-lg text-on-surface tabular-nums">
-                {token.id}
+                {displayToken}
               </p>
               <p className="font-body text-body-md text-muted mt-xs">
                 {getServiceLabel(token.service)}
@@ -315,7 +318,7 @@ export function UserLiveTokenPage() {
 
             <div className="flex flex-col items-center gap-sm">
               <CircularProgress
-                progress={countdownSeconds / 120}
+                progress={countdownSeconds / GRACE_SECONDS}
                 strokeColor={countdownSeconds <= 30 ? '#DC2626' : '#12883E'}
                 size={112}
                 radius={48}
@@ -361,8 +364,8 @@ export function UserLiveTokenPage() {
               <div className="flex flex-col gap-xs">
                 <h1 className="font-headline text-headline-md text-danger">You were skipped</h1>
                 <p className="font-body text-body-md text-muted text-pretty">
-                  Token {token.id} ({getServiceLabel(token.service)}) missed its turn window. Check
-                  in again at the branch entrance to rejoin.
+                  Token {displayToken} ({getServiceLabel(token.service)}) missed its turn window.
+                  Check in again at the branch entrance to rejoin.
                 </p>
               </div>
               <Link
@@ -401,7 +404,7 @@ export function UserLiveTokenPage() {
                   Service completed
                 </h1>
                 <p className="font-body text-body-md text-muted">
-                  Token {token.id} has been marked done. Thank you for visiting!
+                  Token {displayToken} has been marked done. Thank you for visiting!
                 </p>
               </div>
               <Link

@@ -1,10 +1,16 @@
-// TEMP: in-memory + localStorage/BroadcastChannel fake queue store for Phase 2-4 mocks.
+// TEMP: in-memory + localStorage/BroadcastChannel fake queue store for Phase 2-5 mocks.
 // Components must NEVER import this module directly; always go through src/api/index.js.
 import seedData from '../mocks/queue.json';
 import { haversineMeters } from '../utils/geo';
 
 const STORAGE_KEY = 'queuesmart_mock_queue_v1';
 const CHANNEL_NAME = 'queuesmart_mock_queue_sync';
+
+const DEFAULT_SERVICE_SECONDS = {
+  cash: 180,
+  account: 240,
+  loan: 360,
+};
 
 const queueListeners = new Set();
 const orgEventListeners = new Set();
@@ -388,16 +394,23 @@ export function mockGetCounters(orgId) {
   const list = seedData.counters[orgId] || [];
   const state = readState();
   return list.map((c) => {
+    if (c.status === 'closed') {
+      return {
+        id: String(c.id),
+        service: c.service,
+        status: 'closed',
+      };
+    }
     const activeToken = state.tokens.find(
       (t) =>
         t.org_id === orgId &&
-        t.counter === c.id &&
+        Number(t.counter) === c.id &&
         (t.status === 'called' || t.status === 'serving')
     );
     return {
-      id: c.id,
+      id: String(c.id),
       service: c.service,
-      status: activeToken ? 'serving' : 'idle',
+      status: activeToken ? 'busy' : 'idle',
     };
   });
 }
@@ -413,11 +426,15 @@ export function mockCallNext(counterId, orgIdHint = 'o1') {
     throw { error: 'Counter not found', code: 'COUNTER_NOT_FOUND' };
   }
 
+  if (counter.status === 'closed') {
+    throw { error: `Counter ${counter.id} is closed`, code: 'COUNTER_CLOSED' };
+  }
+
   const state = readState();
   const busy = state.tokens.find(
     (t) =>
       t.org_id === orgId &&
-      t.counter === counter.id &&
+      Number(t.counter) === counter.id &&
       (t.status === 'called' || t.status === 'serving')
   );
   if (busy) {
@@ -440,7 +457,7 @@ export function mockCallNext(counterId, orgIdHint = 'o1') {
   const nextToken = waitingForService[0];
   const updatedTokens = state.tokens.map((t) =>
     t.id === nextToken.id
-      ? { ...t, status: 'called', counter: counter.id, position: 0, eta_minutes: 0 }
+      ? { ...t, status: 'called', counter: String(counter.id), position: 0, eta_minutes: 0 }
       : t
   );
 
@@ -463,11 +480,18 @@ function transitionActiveCounterToken(counterId, nextStatus, orgIdHint = 'o1') {
   const active = state.tokens.find(
     (t) =>
       t.org_id === orgId &&
-      t.counter === counter.id &&
+      Number(t.counter) === counter.id &&
       (t.status === 'called' || t.status === 'serving')
   );
   if (!active) {
-    throw { error: `No active token at Counter ${counter.id}`, code: 'NO_ACTIVE_TOKEN' };
+    throw { error: `No active token at Counter ${counter.id}`, code: 'NO_TOKEN_AT_COUNTER' };
+  }
+
+  if (nextStatus === 'skipped' && active.status !== 'called') {
+    throw {
+      error: 'Skip is only allowed while token status is called',
+      code: 'INVALID_TRANSITION',
+    };
   }
 
   const updatedTokens = state.tokens.map((t) =>
@@ -484,6 +508,74 @@ export function mockSkipToken(counterId, orgIdHint = 'o1') {
 
 export function mockCompleteToken(counterId, orgIdHint = 'o1') {
   return transitionActiveCounterToken(counterId, 'done', orgIdHint);
+}
+
+// TEMP: mock-only QR generator returning fixed demo token with 60s expiry
+export function mockGetOrgQr(orgId) {
+  const orgExists = seedData.orgs.some((o) => o.id === orgId);
+  if (!orgExists) {
+    throw { error: 'Organization not found', code: 'ORG_NOT_FOUND' };
+  }
+  return {
+    qr_token: 'QS-DEMO-QR',
+    expires_in: 60,
+  };
+}
+
+// TEMP: computes dashboard stats from the in-memory fake queue
+export function mockGetOrgStats(orgId) {
+  const orgExists = seedData.orgs.some((o) => o.id === orgId);
+  if (!orgExists) {
+    throw { error: 'Organization not found', code: 'ORG_NOT_FOUND' };
+  }
+
+  const state = readState();
+  const orgTokens = state.tokens.filter((t) => t.org_id === orgId);
+  const orgCounters = seedData.counters[orgId] || [];
+
+  const waitingByService = {};
+  for (const svc of seedData.serviceCatalog) {
+    waitingByService[svc] = orgTokens.filter(
+      (t) => t.service === svc && t.status === 'waiting'
+    ).length;
+  }
+
+  const doneTokens = orgTokens.filter((t) => t.status === 'done');
+  const waitingTokens = orgTokens.filter((t) => t.status === 'waiting');
+
+  const avgWaitMinutes =
+    waitingTokens.length > 0
+      ? Math.round(
+          waitingTokens.reduce((sum, t) => sum + (Number(t.eta_minutes) || 0), 0) /
+            waitingTokens.length
+        )
+      : 0;
+
+  const per_counter = orgCounters.map((c) => {
+    const activeToken = orgTokens.find(
+      (t) =>
+        Number(t.counter) === c.id &&
+        (t.status === 'called' || t.status === 'serving')
+    );
+    const servedByCounter = doneTokens.filter((t) => Number(t.counter) === c.id).length;
+    const status =
+      c.status === 'closed' ? 'closed' : activeToken ? 'busy' : 'idle';
+
+    return {
+      counter_id: String(c.id),
+      service: c.service,
+      status,
+      waiting: waitingByService[c.service] || 0,
+      served_today: servedByCounter,
+      avg_service_seconds: DEFAULT_SERVICE_SECONDS[c.service] || 180,
+    };
+  });
+
+  return {
+    served_today: doneTokens.length,
+    avg_wait_minutes: avgWaitMinutes,
+    per_counter,
+  };
 }
 
 export function getMockServiceTokens(orgId, service) {

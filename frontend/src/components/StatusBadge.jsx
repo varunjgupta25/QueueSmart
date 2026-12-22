@@ -2,9 +2,11 @@ const STATUS_STYLES = {
   waiting: 'bg-primary-soft border-primary/20 text-primary',
   called: 'bg-surface border-success/40 text-success',
   serving: 'bg-surface border-success/40 text-success',
+  busy: 'bg-surface border-warning/40 text-warning',
   done: 'bg-background border-border text-muted',
   skipped: 'bg-surface border-danger/40 text-danger',
   idle: 'bg-background border-border text-muted',
+  closed: 'bg-background border-border text-muted',
   open: 'bg-surface border-success/40 text-success',
 };
 
@@ -12,9 +14,11 @@ const STATUS_LABELS = {
   waiting: 'Waiting',
   called: 'Called',
   serving: 'Serving',
+  busy: 'Busy',
   done: 'Done',
   skipped: 'Skipped',
   idle: 'Idle',
+  closed: 'Closed',
   open: 'Open',
 };
 
