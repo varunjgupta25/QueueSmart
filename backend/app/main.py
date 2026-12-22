@@ -9,6 +9,7 @@ from app.config import SWEEP_INTERVAL_SECONDS, get_settings, require_jwt_secret
 from app.deps import get_repo
 from app.engine.queue_engine import expire_overdue_calls
 from app.errors import register_exception_handlers
+from app.events import set_event_loop
 from app.routers import auth, counters, health, orgs, queue, websocket
 
 logger = logging.getLogger(__name__)
@@ -32,6 +33,8 @@ async def _overdue_sweep_loop(app_instance: FastAPI) -> None:
 async def lifespan(app_instance: FastAPI):
     # Fail fast on startup if JWT_SECRET is missing or empty.
     require_jwt_secret()
+    websocket.install_access_log_filter()
+    set_event_loop(asyncio.get_running_loop())
     sweep_task = asyncio.create_task(_overdue_sweep_loop(app_instance))
     try:
         yield
@@ -39,6 +42,7 @@ async def lifespan(app_instance: FastAPI):
         sweep_task.cancel()
         with suppress(asyncio.CancelledError):
             await sweep_task
+        set_event_loop(None)
 
 
 settings = get_settings()

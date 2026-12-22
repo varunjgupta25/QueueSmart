@@ -54,15 +54,20 @@ class QueueRepository(Protocol):
 
     def get_counter(self, counter_id: str) -> dict[str, Any] | None: ...
     def list_counters_for_org(self, org_id: str) -> list[dict[str, Any]]: ...
+    def list_busy_counters(self) -> list[dict[str, Any]]: ...
     def upsert_counter(self, counter: dict[str, Any]) -> dict[str, Any]: ...
+    def heal_orphaned_counter_atomic(self, counter_id: str) -> bool: ...
 
     def list_tokens_for_org(self, org_id: str) -> list[dict[str, Any]]: ...
+    def list_today_active_tokens(
+        self, org_id: str, service: str, now: datetime
+    ) -> list[dict[str, Any]]: ...
     def list_called_tokens(self) -> list[dict[str, Any]]: ...
     def get_active_token_doc_for_user(self, email: str) -> dict[str, Any] | None: ...
     def create_token_atomic(
         self, user_email: str, org_id: str, service: str, now: datetime
     ) -> dict[str, Any]: ...
-    def delete_active_token_for_user(self, email: str) -> bool: ...
+    def delete_active_token_for_user(self, email: str) -> dict[str, Any] | None: ...
 
     def get_service_stats(self, org_id: str, service: str) -> dict[str, Any] | None: ...
     def call_token_atomic(
@@ -75,10 +80,11 @@ class QueueRepository(Protocol):
     def expire_called_token_atomic(
         self, token_doc_id: str, now: datetime, grace_seconds: int
     ) -> dict[str, Any] | None: ...
+    def mark_token_alerted_atomic(self, token_doc_id: str) -> bool: ...
 
 
 class FirestoreRepository:
-    """Thin Firebase Admin Firestore data-access layer (equality queries only)."""
+    """Thin Firebase Admin Firestore data-access layer."""
 
     def __init__(self, client: firestore.Client) -> None:
         self._db = client
@@ -158,13 +164,57 @@ class FirestoreRepository:
         query = self._counters.where(filter=FieldFilter("org_id", "==", org_id))
         return [snap.to_dict() for snap in query.stream()]
 
+    def list_busy_counters(self) -> list[dict[str, Any]]:
+        query = self._counters.where(filter=FieldFilter("status", "==", "busy"))
+        return [snap.to_dict() for snap in query.stream()]
+
     def upsert_counter(self, counter: dict[str, Any]) -> dict[str, Any]:
         payload = dict(counter)
         self._counters.document(payload["id"]).set(payload, merge=True)
         return payload
 
+    def heal_orphaned_counter_atomic(self, counter_id: str) -> bool:
+        counter_ref = self._counters.document(counter_id)
+        transaction = self._db.transaction()
+
+        @firestore.transactional
+        def _txn(txn: firestore.Transaction) -> bool:
+            counter_snap = next(iter(txn.get(counter_ref)), None)
+            if counter_snap is None or not counter_snap.exists:
+                return False
+            counter = counter_snap.to_dict() or {}
+            if counter.get("status") != "busy":
+                return False
+
+            token_doc_id = counter.get("current_token_id")
+            if token_doc_id:
+                token_ref = self._tokens.document(str(token_doc_id))
+                token_snap = next(iter(txn.get(token_ref)), None)
+                if token_snap is not None and token_snap.exists:
+                    token = token_snap.to_dict() or {}
+                    if token.get("status") in ACTIVE_TOKEN_STATUSES:
+                        return False
+
+            txn.set(counter_ref, {"status": "idle", "current_token_id": None}, merge=True)
+            return True
+
+        return _txn(transaction)
+
     def list_tokens_for_org(self, org_id: str) -> list[dict[str, Any]]:
         query = self._tokens.where(filter=FieldFilter("org_id", "==", org_id))
+        return [{**(snap.to_dict() or {}), "_doc_id": snap.id} for snap in query.stream()]
+
+    def list_today_active_tokens(
+        self, org_id: str, service: str, now: datetime
+    ) -> list[dict[str, Any]]:
+        # Requires a Firestore composite index on tokens: (org_id ASC, service ASC, date ASC, status ASC).
+        date_str = now.astimezone(timezone.utc).strftime("%Y%m%d")
+        query = (
+            self._tokens.where(filter=FieldFilter("org_id", "==", org_id))
+            .where(filter=FieldFilter("service", "==", service))
+            .where(filter=FieldFilter("date", "==", date_str))
+            .where(filter=FieldFilter("status", "in", list(ACTIVE_TOKEN_STATUSES)))
+        )
         return [{**(snap.to_dict() or {}), "_doc_id": snap.id} for snap in query.stream()]
 
     def list_called_tokens(self) -> list[dict[str, Any]]:
@@ -215,13 +265,15 @@ class FirestoreRepository:
 
             doc_id = f"{org_id}_{service}_{date_str}_{next_number:03d}"
             token_doc = {
-                "id": f"T-{next_number:03d}",
+                "id": doc_id,
                 "user_email": normalized,
                 "org_id": org_id,
                 "service": service,
+                "date": date_str,
                 "number": next_number,
                 "status": "waiting",
                 "counter": None,
+                "alerted": False,
                 "joined_at": now_iso,
                 "created_at": now_iso,
             }
@@ -230,15 +282,44 @@ class FirestoreRepository:
 
         return _txn(transaction)
 
-    def delete_active_token_for_user(self, email: str) -> bool:
+    def delete_active_token_for_user(self, email: str) -> dict[str, Any] | None:
         normalized = email.strip().lower()
-        query = self._tokens.where(filter=FieldFilter("user_email", "==", normalized))
-        for snap in query.stream():
-            data = snap.to_dict() or {}
-            if data.get("status") in ACTIVE_TOKEN_STATUSES:
-                snap.reference.delete()
-                return True
-        return False
+        user_query = self._tokens.where(filter=FieldFilter("user_email", "==", normalized))
+        transaction = self._db.transaction()
+
+        @firestore.transactional
+        def _txn(txn: firestore.Transaction) -> dict[str, Any] | None:
+            user_snaps = list(txn.get(user_query))
+            active_snap = next(
+                (
+                    snap
+                    for snap in user_snaps
+                    if (snap.to_dict() or {}).get("status") in ACTIVE_TOKEN_STATUSES
+                ),
+                None,
+            )
+            if active_snap is None:
+                return None
+
+            token = active_snap.to_dict() or {}
+            doc_id = active_snap.id
+            counter_id = token.get("counter")
+            if token.get("status") in ("called", "serving") and counter_id:
+                counter_ref = self._counters.document(str(counter_id))
+                counter_snap = next(iter(txn.get(counter_ref)), None)
+                if counter_snap is not None and counter_snap.exists:
+                    counter = counter_snap.to_dict() or {}
+                    if counter.get("current_token_id") == doc_id:
+                        txn.set(
+                            counter_ref,
+                            {"status": "idle", "current_token_id": None},
+                            merge=True,
+                        )
+
+            txn.delete(active_snap.reference)
+            return {**token, "_doc_id": doc_id}
+
+        return _txn(transaction)
 
     def get_service_stats(self, org_id: str, service: str) -> dict[str, Any] | None:
         snap = self._service_stats.document(f"{org_id}_{service}").get()
@@ -420,6 +501,23 @@ class FirestoreRepository:
 
         return _txn(transaction)
 
+    def mark_token_alerted_atomic(self, token_doc_id: str) -> bool:
+        token_ref = self._tokens.document(token_doc_id)
+        transaction = self._db.transaction()
+
+        @firestore.transactional
+        def _txn(txn: firestore.Transaction) -> bool:
+            token_snap = next(iter(txn.get(token_ref)), None)
+            if token_snap is None or not token_snap.exists:
+                return False
+            token = token_snap.to_dict() or {}
+            if token.get("status") != "waiting" or token.get("alerted") is True:
+                return False
+            txn.set(token_ref, {"alerted": True}, merge=True)
+            return True
+
+        return _txn(transaction)
+
 
 class FakeRepository:
     """Thread-safe in-memory repository for pytest (simulates Firestore semantics)."""
@@ -510,12 +608,32 @@ class FakeRepository:
                 deepcopy(c) for c in self.counters.values() if c.get("org_id") == org_id
             ]
 
+    def list_busy_counters(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                deepcopy(c) for c in self.counters.values() if c.get("status") == "busy"
+            ]
+
     def upsert_counter(self, counter: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             existing = self.counters.get(counter["id"], {})
             merged = {**existing, **deepcopy(counter)}
             self.counters[counter["id"]] = merged
             return deepcopy(merged)
+
+    def heal_orphaned_counter_atomic(self, counter_id: str) -> bool:
+        with self._lock:
+            counter = self.counters.get(counter_id)
+            if counter is None or counter.get("status") != "busy":
+                return False
+            token_doc_id = counter.get("current_token_id")
+            if token_doc_id:
+                token = self.tokens.get(str(token_doc_id))
+                if token is not None and token.get("status") in ACTIVE_TOKEN_STATUSES:
+                    return False
+            counter["status"] = "idle"
+            counter["current_token_id"] = None
+            return True
 
     def list_tokens_for_org(self, org_id: str) -> list[dict[str, Any]]:
         with self._lock:
@@ -524,6 +642,25 @@ class FakeRepository:
                 for doc_id, t in self.tokens.items()
                 if t.get("org_id") == org_id
             ]
+
+    def list_today_active_tokens(
+        self, org_id: str, service: str, now: datetime
+    ) -> list[dict[str, Any]]:
+        date_str = now.astimezone(timezone.utc).strftime("%Y%m%d")
+        iso_prefix = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
+        with self._lock:
+            result: list[dict[str, Any]] = []
+            for doc_id, t in self.tokens.items():
+                if (
+                    t.get("org_id") == org_id
+                    and t.get("service") == service
+                    and t.get("status") in ACTIVE_TOKEN_STATUSES
+                ):
+                    doc_date = t.get("date")
+                    joined = str(t.get("joined_at") or "")
+                    if doc_date == date_str or (doc_date is None and joined.startswith(iso_prefix)):
+                        result.append({**deepcopy(t), "_doc_id": doc_id})
+            return result
 
     def list_called_tokens(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -570,20 +707,22 @@ class FakeRepository:
 
             doc_id = f"{seq_key}_{next_number:03d}"
             token_doc = {
-                "id": f"T-{next_number:03d}",
+                "id": doc_id,
                 "user_email": normalized,
                 "org_id": org_id,
                 "service": service,
+                "date": date_str,
                 "number": next_number,
                 "status": "waiting",
                 "counter": None,
+                "alerted": False,
                 "joined_at": now_iso,
                 "created_at": now_iso,
             }
             self.tokens[doc_id] = token_doc
             return {**deepcopy(token_doc), "_doc_id": doc_id}
 
-    def delete_active_token_for_user(self, email: str) -> bool:
+    def delete_active_token_for_user(self, email: str) -> dict[str, Any] | None:
         normalized = email.strip().lower()
         with self._lock:
             for doc_id, token in list(self.tokens.items()):
@@ -591,9 +730,16 @@ class FakeRepository:
                     token.get("user_email") == normalized
                     and token.get("status") in ACTIVE_TOKEN_STATUSES
                 ):
+                    counter_id = token.get("counter")
+                    if token.get("status") in ("called", "serving") and counter_id:
+                        counter = self.counters.get(str(counter_id))
+                        if counter is not None and counter.get("current_token_id") == doc_id:
+                            counter["status"] = "idle"
+                            counter["current_token_id"] = None
+                    removed = {**deepcopy(token), "_doc_id": doc_id}
                     del self.tokens[doc_id]
-                    return True
-            return False
+                    return removed
+            return None
 
     def get_service_stats(self, org_id: str, service: str) -> dict[str, Any] | None:
         with self._lock:
@@ -719,3 +865,15 @@ class FakeRepository:
             token["status"] = "skipped"
             token["skipped_at"] = now_iso
             return {**deepcopy(token), "_doc_id": token_doc_id}
+
+    def mark_token_alerted_atomic(self, token_doc_id: str) -> bool:
+        with self._lock:
+            token = self.tokens.get(token_doc_id)
+            if (
+                token is None
+                or token.get("status") != "waiting"
+                or token.get("alerted") is True
+            ):
+                return False
+            token["alerted"] = True
+            return True

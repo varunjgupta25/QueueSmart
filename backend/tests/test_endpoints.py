@@ -58,8 +58,12 @@ def test_health_endpoint_reports_firestore_failure():
 
 
 def test_websocket_endpoint_accepts_and_sends_hello():
+    from app.security import create_access_token
+
+    app.dependency_overrides[get_repo] = lambda: FakeRepository()
+    token = create_access_token("ws@test.com", "user")
     with TestClient(app) as client:
-        with client.websocket_connect("/ws/org-123") as websocket:
+        with client.websocket_connect(f"/ws/org-123?token={token}") as websocket:
             assert websocket.receive_json() == {"event": "hello", "org": "org-123"}
 
 
