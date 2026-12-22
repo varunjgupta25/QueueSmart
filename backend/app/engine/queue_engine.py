@@ -90,13 +90,63 @@ def build_token_response(
     }
 
 
+def _broadcast_service_state(
+    repo: QueueRepository,
+    org_id: str,
+    service: str,
+    current_time: datetime,
+) -> list[dict[str, Any]]:
+    """Evaluate alerts and broadcast queue_update using only today's active tokens."""
+    active_tokens = sorted(
+        repo.list_today_active_tokens(org_id, service, current_time),
+        key=lambda t: int(t.get("number", 0)),
+    )
+    counters = repo.list_counters_for_org(org_id)
+    stats = repo.get_service_stats(org_id, service)
+
+    token_responses: list[dict[str, Any]] = []
+    for tok in active_tokens:
+        resp = build_token_response(tok, active_tokens, counters, stats)
+        token_responses.append(resp)
+
+        if (
+            tok.get("status") == "waiting"
+            and not tok.get("alerted", False)
+            and should_alert(resp["position"], resp["eta_minutes"])
+        ):
+            doc_id = tok.get("_doc_id")
+            if doc_id and repo.mark_token_alerted_atomic(doc_id):
+                notify(
+                    {
+                        "event": "your_turn_soon",
+                        "token_id": resp["id"],
+                        "eta_minutes": resp["eta_minutes"],
+                        "org_id": org_id,
+                        "service": service,
+                        "user_email": resp["user_email"],
+                    }
+                )
+
+    notify(
+        {
+            "event": "queue_update",
+            "org_id": org_id,
+            "service": service,
+            "tokens": token_responses,
+        }
+    )
+    return token_responses
+
+
 def expire_overdue_calls(
     repo: QueueRepository,
     now: Callable[[], datetime] = utc_now,
 ) -> list[dict[str, Any]]:
-    """Auto-skip every 'called' token older than GRACE_SECONDS. Idempotent and transaction-safe."""
+    """Auto-skip overdue 'called' tokens and heal orphaned busy counters."""
     current_time = now()
     expired_tokens: list[dict[str, Any]] = []
+    affected_services: set[tuple[str, str]] = set()
+
     for token in repo.list_called_tokens():
         called_at = parse_iso_utc(token.get("called_at"))
         if called_at is None:
@@ -109,7 +159,24 @@ def expire_overdue_calls(
         updated = repo.expire_called_token_atomic(doc_id, current_time, GRACE_SECONDS)
         if updated is not None:
             expired_tokens.append(updated)
-            notify({"event": "skipped", "token_id": updated["id"]})
+            affected_services.add((updated["org_id"], updated["service"]))
+            notify(
+                {
+                    "event": "skipped",
+                    "token_id": updated["id"],
+                    "org_id": updated["org_id"],
+                    "service": updated["service"],
+                    "user_email": updated["user_email"],
+                }
+            )
+
+    # Self-heal any busy counter whose current_token_id is missing or no longer active.
+    for counter in repo.list_busy_counters():
+        repo.heal_orphaned_counter_atomic(counter["id"])
+
+    for org_id, service in affected_services:
+        _broadcast_service_state(repo, org_id, service, current_time)
+
     return expired_tokens
 
 
@@ -123,7 +190,8 @@ def get_org_services(
     if org is None:
         raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
 
-    expire_overdue_calls(repo, now)
+    current_time = now()
+    expire_overdue_calls(repo, lambda: current_time)
 
     counters = repo.list_counters_for_org(org_id)
     services: list[str] = []
@@ -132,21 +200,12 @@ def get_org_services(
         if service_name and service_name not in services:
             services.append(service_name)
 
-    tokens = repo.list_tokens_for_org(org_id)
     summaries: list[dict[str, Any]] = []
     for service_name in services:
-        waiting = sum(
-            1
-            for token in tokens
-            if token.get("service") == service_name and token.get("status") == "waiting"
-        )
+        active_tokens = repo.list_today_active_tokens(org_id, service_name, current_time)
+        waiting = sum(1 for token in active_tokens if token.get("status") == "waiting")
         # A new joiner sits behind all currently active tokens (waiting | called | serving).
-        people_ahead = sum(
-            1
-            for token in tokens
-            if token.get("service") == service_name
-            and token.get("status") in ACTIVE_TOKEN_STATUSES
-        )
+        people_ahead = len(active_tokens)
         stats = repo.get_service_stats(org_id, service_name)
         recent = list((stats or {}).get("recent_durations") or [])
         active_counters = _active_counter_count(counters, service_name)
@@ -202,15 +261,19 @@ def join_queue(
             f"Service '{service}' is not offered by '{org_id}'.",
         )
 
+    current_time = now()
     token_doc = repo.create_token_atomic(
         user_email=user_email,
         org_id=org_id,
         service=service,
-        now=now(),
+        now=current_time,
     )
-    org_tokens = repo.list_tokens_for_org(org_id)
+    token_responses = _broadcast_service_state(repo, org_id, service, current_time)
+    for resp in token_responses:
+        if resp["id"] == token_doc["id"]:
+            return resp
     stats = repo.get_service_stats(org_id, service)
-    return build_token_response(token_doc, org_tokens, counters, stats)
+    return build_token_response(token_doc, [token_doc], counters, stats)
 
 
 def get_user_token(
@@ -219,25 +282,29 @@ def get_user_token(
     now: Callable[[], datetime] = utc_now,
 ) -> dict[str, Any] | None:
     """Return the user's active Token with live position and real ETA, or None."""
-    expire_overdue_calls(repo, now)
+    current_time = now()
+    expire_overdue_calls(repo, lambda: current_time)
     token_doc = repo.get_active_token_doc_for_user(user_email)
     if token_doc is None:
         return None
     org_id = token_doc["org_id"]
-    org_tokens = repo.list_tokens_for_org(org_id)
+    service = token_doc["service"]
+    active_tokens = repo.list_today_active_tokens(org_id, service, current_time)
     counters = repo.list_counters_for_org(org_id)
-    stats = repo.get_service_stats(org_id, token_doc["service"])
-    return build_token_response(token_doc, org_tokens, counters, stats)
+    stats = repo.get_service_stats(org_id, service)
+    return build_token_response(token_doc, active_tokens, counters, stats)
 
 
 def leave_queue(
     repo: QueueRepository,
     user_email: str,
+    now: Callable[[], datetime] = utc_now,
 ) -> None:
-    """Remove the user's active token from the queue."""
+    """Remove the user's active token, free any counter it occupied, and broadcast."""
     removed = repo.delete_active_token_for_user(user_email)
-    if not removed:
+    if removed is None:
         raise ApiError(404, "NO_ACTIVE_TOKEN", "No active queue token found.")
+    _broadcast_service_state(repo, removed["org_id"], removed["service"], now())
 
 
 def call_next(
@@ -246,7 +313,8 @@ def call_next(
     now: Callable[[], datetime] = utc_now,
 ) -> dict[str, Any]:
     """Call the lowest-number waiting token for the counter's org + service."""
-    expire_overdue_calls(repo, now)
+    current_time = now()
+    expire_overdue_calls(repo, lambda: current_time)
 
     counter = repo.get_counter(counter_id)
     if counter is None:
@@ -258,15 +326,10 @@ def call_next(
 
     org_id = counter["org_id"]
     service = counter["service"]
-    current_time = now()
 
     for _ in range(_MAX_CALL_NEXT_RETRIES):
-        org_tokens = repo.list_tokens_for_org(org_id)
-        waiting = [
-            t
-            for t in org_tokens
-            if t.get("service") == service and t.get("status") == "waiting"
-        ]
+        active_tokens = repo.list_today_active_tokens(org_id, service, current_time)
+        waiting = [t for t in active_tokens if t.get("status") == "waiting"]
         if not waiting:
             raise ApiError(
                 404,
@@ -286,9 +349,13 @@ def call_next(
                     "event": "called",
                     "token_id": updated_token["id"],
                     "counter": counter_id,
+                    "org_id": org_id,
+                    "service": service,
+                    "user_email": updated_token["user_email"],
                 }
             )
-            return build_token_response(updated_token, org_tokens, [counter], None)
+            _broadcast_service_state(repo, org_id, service, current_time)
+            return build_token_response(updated_token, active_tokens, [counter], None)
 
     raise ApiError(
         409,
@@ -303,8 +370,20 @@ def skip_counter(
     now: Callable[[], datetime] = utc_now,
 ) -> None:
     """Skip the currently called token at a counter and return the counter to idle."""
-    updated_token = repo.skip_token_atomic(counter_id, now())
-    notify({"event": "skipped", "token_id": updated_token["id"]})
+    current_time = now()
+    updated_token = repo.skip_token_atomic(counter_id, current_time)
+    notify(
+        {
+            "event": "skipped",
+            "token_id": updated_token["id"],
+            "org_id": updated_token["org_id"],
+            "service": updated_token["service"],
+            "user_email": updated_token["user_email"],
+        }
+    )
+    _broadcast_service_state(
+        repo, updated_token["org_id"], updated_token["service"], current_time
+    )
 
 
 def complete_counter(
@@ -313,5 +392,8 @@ def complete_counter(
     now: Callable[[], datetime] = utc_now,
 ) -> None:
     """Complete the active token at a counter, record service duration, and return counter to idle."""
-    updated_token = repo.complete_token_atomic(counter_id, now(), ETA_WINDOW)
-    notify({"event": "completed", "token_id": updated_token["id"]})
+    current_time = now()
+    updated_token = repo.complete_token_atomic(counter_id, current_time, ETA_WINDOW)
+    _broadcast_service_state(
+        repo, updated_token["org_id"], updated_token["service"], current_time
+    )
