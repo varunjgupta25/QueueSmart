@@ -315,6 +315,8 @@ def test_org_stats_endpoint_auth_shape_and_metrics():
         "waiting": 1,
         "served_today": 1,
         "avg_service_seconds": 120,
+        "estimated_wait_seconds": 180,
+        "estimated_wait_minutes": 3,
     }
 
     with TestClient(app) as client:
@@ -336,7 +338,15 @@ def test_org_stats_endpoint_auth_shape_and_metrics():
         )
         assert res.status_code == 200
         body = res.json()
-        assert set(body.keys()) == {"served_today", "avg_wait_minutes", "per_counter"}
+        assert set(body.keys()) == {
+            "served_today",
+            "avg_wait_minutes",
+            "estimated_wait_seconds",
+            "estimated_wait_minutes",
+            "avg_service_seconds",
+            "per_counter",
+            "per_service",
+        }
         assert len(body["per_counter"]) == len(SEED_COUNTERS)
 
 

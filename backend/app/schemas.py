@@ -65,12 +65,27 @@ class CounterStatsResponse(BaseModel):
     waiting: int
     served_today: int
     avg_service_seconds: int | float
+    estimated_wait_seconds: int = 0
+    estimated_wait_minutes: int = 0
+
+
+class ServiceStatsResponse(BaseModel):
+    service: str
+    waiting: int
+    active_counters: int
+    avg_service_seconds: int
+    estimated_wait_seconds: int
+    estimated_wait_minutes: int
 
 
 class OrgStatsResponse(BaseModel):
     served_today: int
     avg_wait_minutes: int | float
+    estimated_wait_seconds: int = 0
+    estimated_wait_minutes: int = 0
+    avg_service_seconds: int = 0
     per_counter: list[CounterStatsResponse]
+    per_service: list[ServiceStatsResponse] = Field(default_factory=list)
 
 
 class JoinQueueRequest(BaseModel):
@@ -92,3 +107,9 @@ class TokenResponse(BaseModel):
     eta_minutes: int
     counter: int | str | None = None
     joined_at: str
+
+
+class TokenWaitResponse(TokenResponse):
+    estimated_wait_seconds: int
+    estimated_wait_minutes: int
+    avg_service_seconds: int

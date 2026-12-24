@@ -7,6 +7,7 @@ from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 
 from app.errors import ApiError
+from app.services.wait_time import is_valid_service_duration
 
 ACTIVE_TOKEN_STATUSES = frozenset({"waiting", "called", "serving"})
 
@@ -457,8 +458,9 @@ class FirestoreRepository:
                 if stats_snap is not None and stats_snap.exists
                 else []
             )
-            recent.append(duration_seconds)
-            recent = recent[-eta_window:]
+            if is_valid_service_duration(duration_seconds):
+                recent.append(duration_seconds)
+                recent = recent[-eta_window:]
 
             updated_token = {**token, "status": "done", "completed_at": now_iso}
             txn.set(stats_ref, {"recent_durations": recent}, merge=True)
@@ -839,8 +841,9 @@ class FakeRepository:
             stats_id = f"{token['org_id']}_{token['service']}"
             stats = self.service_stats.setdefault(stats_id, {"recent_durations": []})
             recent = list(stats.get("recent_durations") or [])
-            recent.append(duration_seconds)
-            stats["recent_durations"] = recent[-eta_window:]
+            if is_valid_service_duration(duration_seconds):
+                recent.append(duration_seconds)
+                stats["recent_durations"] = recent[-eta_window:]
 
             token["status"] = "done"
             token["completed_at"] = now_iso

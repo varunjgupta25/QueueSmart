@@ -8,7 +8,7 @@ import { AlertBanner } from '../../components/AlertBanner';
 import { ConnectionBadge } from '../../components/ConnectionBadge';
 import { Navbar } from '../../components/Navbar';
 import { StatusBadge } from '../../components/StatusBadge';
-import { getServiceLabel, maskEmail } from '../../utils/formatters';
+import { formatEstimatedWait, getServiceLabel, maskEmail } from '../../utils/formatters';
 import { STAFF_NAV_LINKS } from './OrgCounterPage';
 
 function formatSeconds(totalSeconds) {
@@ -121,17 +121,37 @@ export function OrgDashboardPage() {
   };
 
   const perCounter = stats?.per_counter || [];
+  const apiPerService = stats?.per_service || [];
 
-  // Aggregate unique waiting counts per service (counters sharing a service report the same waiting count)
-  const waitingByServiceMap = new Map();
-  for (const row of perCounter) {
-    if (!waitingByServiceMap.has(row.service)) {
-      waitingByServiceMap.set(row.service, row.waiting || 0);
-    }
-  }
-  const waitingByService = Array.from(waitingByServiceMap.entries()).map(
-    ([service, waiting]) => ({ service, waiting })
-  );
+  // Prefer backend per_service wait metrics; fall back to aggregating per_counter for mocks
+  const waitingByService =
+    apiPerService.length > 0
+      ? apiPerService.map((item) => ({
+          service: item.service,
+          waiting: item.waiting || 0,
+          active_counters: item.active_counters || 0,
+          avg_service_seconds: item.avg_service_seconds || 0,
+          estimated_wait_seconds: item.estimated_wait_seconds || 0,
+          estimated_wait_minutes: item.estimated_wait_minutes || 0,
+        }))
+      : (() => {
+          const map = new Map();
+          for (const row of perCounter) {
+            if (!map.has(row.service)) {
+              map.set(row.service, {
+                service: row.service,
+                waiting: row.waiting || 0,
+                active_counters: row.status !== 'closed' ? 1 : 0,
+                avg_service_seconds: row.avg_service_seconds || 0,
+                estimated_wait_seconds: row.estimated_wait_seconds || 0,
+                estimated_wait_minutes: row.estimated_wait_minutes || 0,
+              });
+            } else if (row.status !== 'closed') {
+              map.get(row.service).active_counters += 1;
+            }
+          }
+          return Array.from(map.values());
+        })();
   const totalWaiting = waitingByService.reduce((sum, item) => sum + item.waiting, 0);
   const maxWaiting = Math.max(1, ...waitingByService.map((item) => item.waiting));
   const activeCountersCount = perCounter.filter((c) => c.status !== 'closed').length;
@@ -221,11 +241,11 @@ export function OrgDashboardPage() {
 
               <article className="bg-surface border border-border rounded-lg p-lg shadow-sm flex flex-col justify-between gap-sm">
                 <div className="flex items-center justify-between gap-sm">
-                  <span className="font-body text-body-md text-muted">Avg wait (minutes)</span>
+                  <span className="font-body text-body-md text-muted">Avg handling time</span>
                   <Clock className="w-5 h-5 text-primary" aria-hidden="true" />
                 </div>
                 <span className="font-headline text-headline-lg text-on-surface tabular-nums">
-                  {stats?.avg_wait_minutes ?? 0}
+                  {formatSeconds(stats?.avg_service_seconds ?? 0)}
                 </span>
               </article>
 
@@ -262,15 +282,24 @@ export function OrgDashboardPage() {
                 <div className="flex flex-col gap-md">
                   {waitingByService.map((item) => {
                     const widthPct = Math.round((item.waiting / maxWaiting) * 100);
+                    const estLabel =
+                      item.waiting === 0
+                        ? '0 min'
+                        : formatEstimatedWait({
+                            estimated_wait_seconds: item.estimated_wait_seconds,
+                            estimated_wait_minutes: item.estimated_wait_minutes,
+                          });
                     return (
                       <div key={item.service} className="flex flex-col gap-xs">
-                        <div className="flex items-center justify-between gap-sm">
+                        <div className="flex flex-wrap items-center justify-between gap-sm">
                           <span className="font-label text-label-md text-on-surface">
                             {getServiceLabel(item.service)}
                           </span>
-                          <span className="font-label text-label-md text-muted tabular-nums">
-                            {item.waiting} waiting
-                          </span>
+                          <div className="flex flex-wrap items-center gap-md font-label text-label-md text-muted tabular-nums">
+                            <span>Avg handling: {formatSeconds(item.avg_service_seconds)}</span>
+                            <span>Est. wait: {estLabel}</span>
+                            <span>{item.waiting} waiting</span>
+                          </div>
                         </div>
                         <div className="w-full h-3 rounded-full bg-background border border-border overflow-hidden">
                           <div

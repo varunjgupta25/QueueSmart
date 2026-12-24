@@ -14,6 +14,11 @@ export const SERVICE_METADATA = {
     countersLabel: 'Counter 5',
     icon: 'landmark',
   },
+  kyc: {
+    label: 'KYC Verification',
+    countersLabel: 'KYC Desk',
+    icon: 'shield-check',
+  },
 };
 
 export function getServiceLabel(service) {
@@ -56,4 +61,19 @@ export function formatMinutesSince(isoString) {
   if (Number.isNaN(ts)) return '0 min';
   const diffMins = Math.max(0, Math.round((Date.now() - ts) / 60000));
   return `${diffMins} min`;
+}
+
+export function formatEstimatedWait(tokenOrWait) {
+  if (tokenOrWait == null) return '< 1 min';
+  const waitSecs = tokenOrWait.estimated_wait_seconds;
+  const waitMins = tokenOrWait.estimated_wait_minutes ?? tokenOrWait.eta_minutes;
+  const position = tokenOrWait.position;
+
+  if (position === 1) return '< 1 min';
+  if (typeof waitSecs === 'number' && Number.isFinite(waitSecs)) {
+    if (waitSecs < 60) return '< 1 min';
+    return `~${Math.ceil(waitSecs / 60)} min`;
+  }
+  const mins = typeof waitMins === 'number' && Number.isFinite(waitMins) ? waitMins : 0;
+  return mins <= 0 ? '< 1 min' : `~${mins} min`;
 }

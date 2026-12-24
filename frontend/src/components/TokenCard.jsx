@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import {
+  formatEstimatedWait,
   formatExpectedTurn,
   formatTokenNumber,
   getOrdinal,
@@ -55,13 +56,13 @@ export function TokenCard({ token, leaving = false, onLeave }) {
         <div className="flex items-center justify-between py-sm">
           <dt className="font-body text-body-md text-muted">Estimated wait</dt>
           <dd className="font-label text-label-lg text-on-surface tabular-nums">
-            ~{token.eta_minutes} min
+            {formatEstimatedWait(token)}
           </dd>
         </div>
         <div className="flex items-center justify-between py-sm">
           <dt className="font-body text-body-md text-muted">Expected turn</dt>
           <dd className="font-label text-label-lg text-on-surface tabular-nums">
-            {formatExpectedTurn(token.eta_minutes)}
+            {formatExpectedTurn(token.estimated_wait_minutes ?? token.eta_minutes)}
           </dd>
         </div>
       </dl>

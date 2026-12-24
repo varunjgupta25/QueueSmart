@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { formatTokenNumber, maskEmail } from './formatters.js';
+import { formatEstimatedWait, formatTokenNumber, maskEmail } from './formatters.js';
 
 test('formatTokenNumber pads number and ignores token.id', () => {
   assert.equal(formatTokenNumber({ id: 'uuid-999', number: 14 }), 'T-014');
@@ -11,4 +11,17 @@ test('formatTokenNumber pads number and ignores token.id', () => {
 test('maskEmail masks local part while preserving domain', () => {
   assert.equal(maskEmail('alice@gmail.com'), 'a***@gmail.com');
   assert.equal(maskEmail('priya.staff@hdfcbank.com'), 'p***@hdfcbank.com');
+});
+
+test('formatEstimatedWait handles next-in-line (< 1 min) and minute estimates', () => {
+  assert.equal(formatEstimatedWait({ position: 1, eta_minutes: 0 }), '< 1 min');
+  assert.equal(
+    formatEstimatedWait({ position: 2, estimated_wait_seconds: 45, estimated_wait_minutes: 1 }),
+    '< 1 min'
+  );
+  assert.equal(
+    formatEstimatedWait({ position: 4, estimated_wait_seconds: 720, estimated_wait_minutes: 12 }),
+    '~12 min'
+  );
+  assert.equal(formatEstimatedWait({ position: 3, eta_minutes: 6 }), '~6 min');
 });

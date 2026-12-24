@@ -19,7 +19,7 @@ import { TokenCard } from '../../components/TokenCard';
 import { GRACE_SECONDS, USE_MOCKS } from '../../config';
 import { useWakeLock } from '../../hooks/useWakeLock';
 import { playQueueAlertSound, triggerCallVibration } from '../../utils/alerts';
-import { formatTokenNumber, getServiceLabel } from '../../utils/formatters';
+import { formatEstimatedWait, formatTokenNumber, getServiceLabel } from '../../utils/formatters';
 
 const STATUS_RANK = {
   waiting: 1,
@@ -103,10 +103,27 @@ export function UserLiveTokenPage() {
             status: ownUpdate.status,
             position: ownUpdate.position,
             eta_minutes: ownUpdate.eta_minutes,
+            estimated_wait_minutes:
+              ownUpdate.estimated_wait_minutes ?? ownUpdate.eta_minutes,
+            estimated_wait_seconds:
+              typeof ownUpdate.estimated_wait_seconds === 'number'
+                ? ownUpdate.estimated_wait_seconds
+                : undefined,
+            avg_service_seconds:
+              typeof ownUpdate.avg_service_seconds === 'number'
+                ? ownUpdate.avg_service_seconds
+                : prev?.avg_service_seconds,
             counter: ownUpdate.counter,
             joined_at: ownUpdate.joined_at,
           })
         );
+        getMyToken()
+          .then((fresh) => {
+            if (fresh && fresh.id === tokenId) {
+              setToken((prev) => mergeTokenForward(prev, fresh));
+            }
+          })
+          .catch(() => {});
       } else {
         setToken((prev) => {
           if (prev && (prev.status === 'called' || prev.status === 'serving')) {
@@ -460,7 +477,13 @@ export function UserLiveTokenPage() {
     );
   }
 
-  const etaForBanner = turnSoonAlert?.eta_minutes ?? token.eta_minutes;
+  const etaForBanner =
+    turnSoonAlert?.eta_minutes ?? token.estimated_wait_minutes ?? token.eta_minutes;
+  const formattedWaitBanner = formatEstimatedWait({
+    ...token,
+    eta_minutes: etaForBanner,
+    estimated_wait_minutes: etaForBanner,
+  });
 
   return (
     <div className="min-h-screen bg-background text-on-surface font-body">
@@ -491,7 +514,7 @@ export function UserLiveTokenPage() {
               title="Almost your turn"
               message={`You are ${
                 token.position === 1 ? 'next in line' : `#${token.position} in line`
-              } (~${etaForBanner} min). Please head toward the counter.`}
+              } (${formattedWaitBanner}). Please head toward the counter.`}
               action={
                 <button
                   type="button"

@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends
 from app.deps import get_current_user, get_repo
 from app.engine import queue_engine
 from app.repo import QueueRepository
-from app.schemas import JoinQueueRequest, OkResponse, TokenResponse
+from app.schemas import JoinQueueRequest, OkResponse, TokenResponse, TokenWaitResponse
 
 router = APIRouter(prefix="/api/queue", tags=["queue"])
 
@@ -28,15 +28,15 @@ def join_queue(
     return TokenResponse(**token)
 
 
-@router.get("/me", response_model=TokenResponse | None)
+@router.get("/me", response_model=TokenWaitResponse | None)
 def get_my_token(
     current_user: dict[str, Any] = Depends(get_current_user),
     repo: QueueRepository = Depends(get_repo),
-) -> TokenResponse | None:
+) -> TokenWaitResponse | None:
     token = queue_engine.get_user_token(repo, current_user["email"])
     if token is None:
         return None
-    return TokenResponse(**token)
+    return TokenWaitResponse(**token)
 
 
 @router.post("/leave", response_model=OkResponse)

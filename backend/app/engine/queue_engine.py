@@ -13,6 +13,7 @@ from app.errors import ApiError
 from app.events import notify
 from app.repo import ACTIVE_TOKEN_STATUSES, QueueRepository, parse_iso_utc, to_iso_utc, utc_now
 from app.security import create_qr_token, verify_qr_token
+from app.services.wait_time import compute_avg_service_seconds, estimate_wait
 
 _MAX_CALL_NEXT_RETRIES = 10
 _EARTH_RADIUS_METERS = 6_371_000.0
@@ -55,15 +56,11 @@ def compute_eta_minutes(
     active_counters: int,
 ) -> int:
     """Compute ceiling ETA in minutes using rolling-average service duration and active counters."""
-    if people_ahead <= 0:
-        return 0
-    avg_service_seconds = (
-        sum(recent_durations) / len(recent_durations)
-        if recent_durations
-        else float(DEFAULT_SERVICE_SECONDS)
-    )
-    counters = max(1, active_counters)
-    return int(math.ceil(people_ahead * avg_service_seconds / 60.0 / counters))
+    return estimate_wait(
+        ahead_count=people_ahead,
+        durations=recent_durations,
+        active_counters=active_counters,
+    )["estimated_wait_minutes"]
 
 
 def _normalize_counter_status(counter: dict[str, Any]) -> str:
@@ -90,15 +87,22 @@ def build_token_response(
     org_tokens: list[dict[str, Any]],
     counters: list[dict[str, Any]],
     service_stats: dict[str, Any] | None,
+    include_wait_metrics: bool = False,
 ) -> dict[str, Any]:
-    """Build the exact 10-field API contract Token object with real position and ETA."""
+    """Build the API contract Token object with live position and rolling-average wait."""
     status = token["status"]
     service = token["service"]
     number = int(token["number"])
+    recent = list((service_stats or {}).get("recent_durations") or [])
+    active_counters = _active_counter_count(counters, service)
 
     if status in ("called", "serving"):
         position = 0
-        eta_minutes = 0
+        wait = {
+            "estimated_wait_seconds": 0,
+            "estimated_wait_minutes": 0,
+            "avg_service_seconds": compute_avg_service_seconds(recent),
+        }
     else:
         waiting_ahead = sum(
             1
@@ -115,11 +119,13 @@ def build_token_response(
             and other.get("status") in ACTIVE_TOKEN_STATUSES
             and int(other.get("number", 0)) < number
         )
-        recent = list((service_stats or {}).get("recent_durations") or [])
-        active_counters = _active_counter_count(counters, service)
-        eta_minutes = compute_eta_minutes(people_ahead, recent, active_counters)
+        wait = estimate_wait(
+            ahead_count=people_ahead,
+            durations=recent,
+            active_counters=active_counters,
+        )
 
-    return {
+    payload = {
         "id": token["id"],
         "user_email": token["user_email"],
         "org_id": token["org_id"],
@@ -127,10 +133,15 @@ def build_token_response(
         "number": number,
         "status": status,
         "position": position,
-        "eta_minutes": eta_minutes,
+        "eta_minutes": wait["estimated_wait_minutes"],
         "counter": token.get("counter"),
         "joined_at": to_iso_utc(token["joined_at"]),
     }
+    if include_wait_metrics:
+        payload["estimated_wait_seconds"] = wait["estimated_wait_seconds"]
+        payload["estimated_wait_minutes"] = wait["estimated_wait_minutes"]
+        payload["avg_service_seconds"] = wait["avg_service_seconds"]
+    return payload
 
 
 def _broadcast_service_state(
@@ -312,7 +323,15 @@ def get_org_queue(
         )
         stats = repo.get_service_stats(org_id, svc)
         for tok in active_tokens:
-            result.append(build_token_response(tok, active_tokens, counters, stats))
+            result.append(
+                build_token_response(
+                    tok,
+                    active_tokens,
+                    counters,
+                    stats,
+                    include_wait_metrics=True,
+                )
+            )
     return result
 
 
@@ -400,6 +419,40 @@ def get_org_stats(
             if svc:
                 waiting_by_service[svc] = waiting_by_service.get(svc, 0) + 1
 
+    service_names: list[str] = []
+    for counter in sorted(counters, key=lambda item: str(item.get("id", ""))):
+        svc = str(counter.get("service") or "")
+        if svc and svc not in service_names:
+            service_names.append(svc)
+
+    service_metrics: dict[str, dict[str, int]] = {}
+    per_service: list[dict[str, Any]] = []
+    for svc in service_names:
+        svc_stats = repo.get_service_stats(org_id, svc)
+        recent = list((svc_stats or {}).get("recent_durations") or [])
+        active_cnt = sum(
+            1
+            for c in counters
+            if c.get("service") == svc and _normalize_counter_status(c) != "closed"
+        )
+        waiting_cnt = waiting_by_service.get(svc, 0)
+        wait_info = estimate_wait(
+            ahead_count=waiting_cnt,
+            durations=recent,
+            active_counters=max(1, active_cnt),
+        )
+        service_metrics[svc] = wait_info
+        per_service.append(
+            {
+                "service": svc,
+                "waiting": waiting_cnt,
+                "active_counters": active_cnt,
+                "avg_service_seconds": wait_info["avg_service_seconds"],
+                "estimated_wait_seconds": wait_info["estimated_wait_seconds"],
+                "estimated_wait_minutes": wait_info["estimated_wait_minutes"],
+            }
+        )
+
     per_counter: list[dict[str, Any]] = []
     for counter in sorted(counters, key=lambda item: str(item.get("id", ""))):
         counter_id = str(counter.get("id") or "")
@@ -414,17 +467,11 @@ def get_org_stats(
             if called_at is not None and completed_at is not None:
                 durations.append(max(0.0, (completed_at - called_at).total_seconds()))
 
+        svc_wait = service_metrics.get(service, estimate_wait(0, None, 1))
         if durations:
             avg_service_seconds = int(round(sum(durations) / len(durations)))
         else:
-            svc_stats = repo.get_service_stats(org_id, service) if service else None
-            raw_recent = (svc_stats or {}).get("recent_durations") or []
-            recent = [
-                float(x) for x in raw_recent if isinstance(x, (int, float))
-            ]
-            avg_service_seconds = (
-                int(round(sum(recent) / len(recent))) if recent else 0
-            )
+            avg_service_seconds = svc_wait["avg_service_seconds"]
 
         per_counter.append(
             {
@@ -434,13 +481,42 @@ def get_org_stats(
                 "waiting": waiting_by_service.get(service, 0),
                 "served_today": len(counter_done),
                 "avg_service_seconds": avg_service_seconds,
+                "estimated_wait_seconds": svc_wait["estimated_wait_seconds"],
+                "estimated_wait_minutes": svc_wait["estimated_wait_minutes"],
             }
         )
+
+    total_waiting = sum(item["waiting"] for item in per_service)
+    if total_waiting > 0:
+        org_est_wait_seconds = int(
+            round(
+                sum(item["estimated_wait_seconds"] * item["waiting"] for item in per_service)
+                / total_waiting
+            )
+        )
+    else:
+        org_est_wait_seconds = 0
+    org_est_wait_minutes = (
+        int(math.ceil(org_est_wait_seconds / 60.0)) if org_est_wait_seconds > 0 else 0
+    )
+    org_avg_service_seconds = (
+        int(
+            round(
+                sum(item["avg_service_seconds"] for item in per_service) / len(per_service)
+            )
+        )
+        if per_service
+        else int(DEFAULT_SERVICE_SECONDS)
+    )
 
     return {
         "served_today": len(done_today),
         "avg_wait_minutes": avg_wait_minutes,
+        "estimated_wait_seconds": org_est_wait_seconds,
+        "estimated_wait_minutes": org_est_wait_minutes,
+        "avg_service_seconds": org_avg_service_seconds,
         "per_counter": per_counter,
+        "per_service": per_service,
     }
 
 
@@ -510,7 +586,13 @@ def get_user_token(
     active_tokens = repo.list_today_active_tokens(org_id, service, current_time)
     counters = repo.list_counters_for_org(org_id)
     stats = repo.get_service_stats(org_id, service)
-    return build_token_response(token_doc, active_tokens, counters, stats)
+    return build_token_response(
+        token_doc,
+        active_tokens,
+        counters,
+        stats,
+        include_wait_metrics=True,
+    )
 
 
 def leave_queue(
