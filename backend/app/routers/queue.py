@@ -16,12 +16,14 @@ def join_queue(
     current_user: dict[str, Any] = Depends(get_current_user),
     repo: QueueRepository = Depends(get_repo),
 ) -> TokenResponse:
-    # Phase 4 will validate lat/lng geofencing and qr_token; until then they are accepted as-is.
     token = queue_engine.join_queue(
         repo=repo,
         user_email=current_user["email"],
         org_id=body.org_id,
         service=body.service,
+        lat=body.lat,
+        lng=body.lng,
+        qr_token=body.qr_token,
     )
     return TokenResponse(**token)
 

@@ -1,0 +1,340 @@
+from datetime import datetime, timedelta, timezone
+
+from fastapi.testclient import TestClient
+import pytest
+
+from app.config import QR_ROTATION_SECONDS, get_settings
+from app.deps import get_repo
+from app.engine import queue_engine
+from app.main import app
+from app.repo import FakeRepository, utc_now
+from app.security import create_access_token, create_qr_token
+from scripts.seed import SEED_COUNTERS, SEED_ORG, seed_database
+
+
+@pytest.fixture(autouse=True)
+def isolated_phase4_env(monkeypatch):
+    get_settings.cache_clear()
+    monkeypatch.setenv("JWT_SECRET", "test-jwt-secret-for-unit-tests-only")
+    yield
+    app.dependency_overrides.clear()
+    get_settings.cache_clear()
+
+
+def _auth(email: str, role: str = "user") -> dict[str, str]:
+    return {"Authorization": f"Bearer {create_access_token(email, role)}"}
+
+
+def test_join_inside_geofence_and_zero_distance_boundary_succeeds():
+    repo = FakeRepository()
+    seed_database(repo)
+    app.dependency_overrides[get_repo] = lambda: repo
+
+    with TestClient(app) as client:
+        qr_res = client.get(
+            f"/api/orgs/{SEED_ORG['id']}/qr",
+            headers=_auth("staff@test.com", "staff"),
+        )
+        assert qr_res.status_code == 200
+        qr_token = qr_res.json()["qr_token"]
+
+        # Exact branch coordinates (0m distance)
+        join_exact = client.post(
+            "/api/queue/join",
+            headers=_auth("u1@test.com"),
+            json={
+                "org_id": SEED_ORG["id"],
+                "service": "cash",
+                "lat": SEED_ORG["lat"],
+                "lng": SEED_ORG["lng"],
+                "qr_token": qr_token,
+            },
+        )
+        assert join_exact.status_code == 200
+        assert join_exact.json()["status"] == "waiting"
+
+        # ~22m north of branch (well inside 50m radius)
+        join_near = client.post(
+            "/api/queue/join",
+            headers=_auth("u2@test.com"),
+            json={
+                "org_id": SEED_ORG["id"],
+                "service": "cash",
+                "lat": SEED_ORG["lat"] + 0.0002,
+                "lng": SEED_ORG["lng"],
+                "qr_token": qr_token,
+            },
+        )
+        assert join_near.status_code == 200
+        assert join_near.json()["position"] == 2
+
+
+def test_join_outside_geofence_returns_403_out_of_range_and_does_not_mutate(monkeypatch):
+    repo = FakeRepository()
+    seed_database(repo)
+    app.dependency_overrides[get_repo] = lambda: repo
+
+    events: list[dict] = []
+    monkeypatch.setattr(queue_engine, "notify", events.append)
+
+    with TestClient(app) as client:
+        qr_token = client.get(
+            f"/api/orgs/{SEED_ORG['id']}/qr",
+            headers=_auth("staff@test.com", "staff"),
+        ).json()["qr_token"]
+
+        far_res = client.post(
+            "/api/queue/join",
+            headers=_auth("far@test.com"),
+            json={
+                "org_id": SEED_ORG["id"],
+                "service": "cash",
+                "lat": 19.200,
+                "lng": 72.900,
+                "qr_token": qr_token,
+            },
+        )
+        assert far_res.status_code == 403
+        assert far_res.json()["code"] == "OUT_OF_RANGE"
+
+        # Just outside 50m (~67m north)
+        edge_res = client.post(
+            "/api/queue/join",
+            headers=_auth("edge@test.com"),
+            json={
+                "org_id": SEED_ORG["id"],
+                "service": "cash",
+                "lat": SEED_ORG["lat"] + 0.0006,
+                "lng": SEED_ORG["lng"],
+                "qr_token": qr_token,
+            },
+        )
+        assert edge_res.status_code == 403
+        assert edge_res.json()["code"] == "OUT_OF_RANGE"
+
+    assert repo.tokens == {}
+    assert events == []
+
+
+def test_join_invalid_coordinates_returns_400():
+    repo = FakeRepository()
+    seed_database(repo)
+    app.dependency_overrides[get_repo] = lambda: repo
+
+    with TestClient(app) as client:
+        qr_token = client.get(
+            f"/api/orgs/{SEED_ORG['id']}/qr",
+            headers=_auth("staff@test.com", "staff"),
+        ).json()["qr_token"]
+
+        res = client.post(
+            "/api/queue/join",
+            headers=_auth("u1@test.com"),
+            json={
+                "org_id": SEED_ORG["id"],
+                "service": "cash",
+                "lat": 91.0,
+                "lng": 72.8777,
+                "qr_token": qr_token,
+            },
+        )
+        assert res.status_code == 400
+        assert res.json()["code"] == "INVALID_COORDINATES"
+
+
+def test_join_invalid_qr_returns_403_invalid_qr(monkeypatch):
+    repo = FakeRepository()
+    seed_database(repo)
+    repo.upsert_org(
+        {
+            "id": "org-other",
+            "name": "Other Branch",
+            "type": "bank",
+            "lat": 19.076,
+            "lng": 72.8777,
+            "radius_m": 50,
+        }
+    )
+    app.dependency_overrides[get_repo] = lambda: repo
+
+    events: list[dict] = []
+    monkeypatch.setattr(queue_engine, "notify", events.append)
+
+    with TestClient(app) as client:
+        other_qr = client.get(
+            "/api/orgs/org-other/qr",
+            headers=_auth("staff@test.com", "staff"),
+        ).json()["qr_token"]
+        valid_qr = client.get(
+            f"/api/orgs/{SEED_ORG['id']}/qr",
+            headers=_auth("staff@test.com", "staff"),
+        ).json()["qr_token"]
+        tampered_qr = valid_qr[:-1] + ("0" if valid_qr[-1] != "0" else "1")
+
+        for bad_qr in ("not-a-qr", "QS.abc.def", other_qr, tampered_qr):
+            res = client.post(
+                "/api/queue/join",
+                headers=_auth("u1@test.com"),
+                json={
+                    "org_id": SEED_ORG["id"],
+                    "service": "cash",
+                    "lat": SEED_ORG["lat"],
+                    "lng": SEED_ORG["lng"],
+                    "qr_token": bad_qr,
+                },
+            )
+            assert res.status_code == 403
+            assert res.json()["code"] == "INVALID_QR"
+
+    assert repo.tokens == {}
+    assert events == []
+
+
+def test_join_expired_qr_returns_403_expired_qr():
+    repo = FakeRepository()
+    seed_database(repo)
+
+    issued_at = datetime(2026, 12, 24, 10, 0, 0, tzinfo=timezone.utc)
+    qr_payload = queue_engine.get_org_qr(repo, SEED_ORG["id"], now=lambda: issued_at)
+    assert qr_payload["expires_in"] == QR_ROTATION_SECONDS
+
+    # 59 seconds later -> still valid
+    within_ttl = issued_at + timedelta(seconds=QR_ROTATION_SECONDS - 1)
+    tok = queue_engine.join_queue(
+        repo=repo,
+        user_email="ok@test.com",
+        org_id=SEED_ORG["id"],
+        service="cash",
+        lat=SEED_ORG["lat"],
+        lng=SEED_ORG["lng"],
+        qr_token=qr_payload["qr_token"],
+        now=lambda: within_ttl,
+    )
+    assert tok["status"] == "waiting"
+
+    # 60 seconds later (exact expiry boundary) -> EXPIRED_QR
+    at_expiry = issued_at + timedelta(seconds=QR_ROTATION_SECONDS)
+    with pytest.raises(Exception) as exc_info:
+        queue_engine.join_queue(
+            repo=repo,
+            user_email="exact-expiry@test.com",
+            org_id=SEED_ORG["id"],
+            service="cash",
+            lat=SEED_ORG["lat"],
+            lng=SEED_ORG["lng"],
+            qr_token=qr_payload["qr_token"],
+            now=lambda: at_expiry,
+        )
+    assert getattr(exc_info.value, "code", None) == "EXPIRED_QR"
+    assert getattr(exc_info.value, "status_code", None) == 403
+
+    # Expired token against HTTP endpoint (uses utc_now) -> 403 EXPIRED_QR
+    expired_ts = int((utc_now() - timedelta(seconds=120)).timestamp())
+    expired_token = create_qr_token(
+        SEED_ORG["id"],
+        expires_at_ts=expired_ts,
+        secret="test-jwt-secret-for-unit-tests-only",
+    )
+
+    app.dependency_overrides[get_repo] = lambda: repo
+    with TestClient(app) as client:
+        res = client.post(
+            "/api/queue/join",
+            headers=_auth("late@test.com"),
+            json={
+                "org_id": SEED_ORG["id"],
+                "service": "cash",
+                "lat": SEED_ORG["lat"],
+                "lng": SEED_ORG["lng"],
+                "qr_token": expired_token,
+            },
+        )
+        assert res.status_code == 403
+        assert res.json()["code"] == "EXPIRED_QR"
+
+
+def test_org_qr_endpoint_auth_and_contract_shape():
+    repo = FakeRepository()
+    seed_database(repo)
+    app.dependency_overrides[get_repo] = lambda: repo
+
+    with TestClient(app) as client:
+        assert client.get(f"/api/orgs/{SEED_ORG['id']}/qr").status_code == 401
+        assert (
+            client.get(
+                f"/api/orgs/{SEED_ORG['id']}/qr", headers=_auth("user@test.com", "user")
+            ).status_code
+            == 403
+        )
+        missing = client.get(
+            "/api/orgs/missing-org/qr", headers=_auth("staff@test.com", "staff")
+        )
+        assert missing.status_code == 404
+        assert missing.json()["code"] == "ORG_NOT_FOUND"
+
+        res = client.get(
+            f"/api/orgs/{SEED_ORG['id']}/qr", headers=_auth("staff@test.com", "staff")
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert set(body.keys()) == {"qr_token", "expires_in"}
+        assert isinstance(body["qr_token"], str) and body["qr_token"].startswith("QS.")
+        assert body["expires_in"] == 60
+
+
+def test_org_stats_endpoint_auth_shape_and_metrics():
+    repo = FakeRepository()
+    seed_database(repo)
+    app.dependency_overrides[get_repo] = lambda: repo
+
+    t0 = datetime(2026, 12, 24, 10, 0, 0, tzinfo=timezone.utc)
+    qr = queue_engine.get_org_qr(repo, SEED_ORG["id"], now=lambda: t0)["qr_token"]
+
+    # Join 2 cash users at t0, call & complete u1 (wait 60s, service 120s), leave u2 waiting.
+    queue_engine.join_queue(
+        repo, "u1@test.com", SEED_ORG["id"], "cash", SEED_ORG["lat"], SEED_ORG["lng"], qr, now=lambda: t0
+    )
+    queue_engine.join_queue(
+        repo, "u2@test.com", SEED_ORG["id"], "cash", SEED_ORG["lat"], SEED_ORG["lng"], qr, now=lambda: t0
+    )
+    queue_engine.call_next(repo, "counter-mumbai-cash-1", now=lambda: t0 + timedelta(seconds=60))
+    queue_engine.complete_counter(
+        repo, "counter-mumbai-cash-1", now=lambda: t0 + timedelta(seconds=180)
+    )
+
+    stats = queue_engine.get_org_stats(repo, SEED_ORG["id"], now=lambda: t0 + timedelta(seconds=180))
+    assert stats["served_today"] == 1
+    assert stats["avg_wait_minutes"] == 1.0
+    assert len(stats["per_counter"]) == len(SEED_COUNTERS)
+
+    cash_row = next(r for r in stats["per_counter"] if r["counter_id"] == "counter-mumbai-cash-1")
+    assert cash_row == {
+        "counter_id": "counter-mumbai-cash-1",
+        "service": "cash",
+        "status": "idle",
+        "waiting": 1,
+        "served_today": 1,
+        "avg_service_seconds": 120,
+    }
+
+    with TestClient(app) as client:
+        assert client.get(f"/api/orgs/{SEED_ORG['id']}/stats").status_code == 401
+        assert (
+            client.get(
+                f"/api/orgs/{SEED_ORG['id']}/stats", headers=_auth("user@test.com", "user")
+            ).status_code
+            == 403
+        )
+        missing = client.get(
+            "/api/orgs/missing-org/stats", headers=_auth("staff@test.com", "staff")
+        )
+        assert missing.status_code == 404
+        assert missing.json()["code"] == "ORG_NOT_FOUND"
+
+        res = client.get(
+            f"/api/orgs/{SEED_ORG['id']}/stats", headers=_auth("staff@test.com", "staff")
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert set(body.keys()) == {"served_today", "avg_wait_minutes", "per_counter"}
+        assert len(body["per_counter"]) == len(SEED_COUNTERS)

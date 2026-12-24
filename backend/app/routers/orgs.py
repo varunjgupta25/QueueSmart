@@ -5,7 +5,13 @@ from fastapi import APIRouter, Depends
 from app.deps import get_current_user, get_repo, require_staff
 from app.engine import queue_engine
 from app.repo import QueueRepository
-from app.schemas import CounterResponse, OrgResponse, ServiceSummaryResponse
+from app.schemas import (
+    CounterResponse,
+    OrgQrResponse,
+    OrgResponse,
+    OrgStatsResponse,
+    ServiceSummaryResponse,
+)
 
 router = APIRouter(prefix="/api/orgs", tags=["orgs"])
 
@@ -47,3 +53,23 @@ def list_org_counters(
 ) -> list[CounterResponse]:
     counters = queue_engine.get_org_counters(repo, org_id)
     return [CounterResponse(**item) for item in counters]
+
+
+@router.get("/{org_id}/qr", response_model=OrgQrResponse)
+def get_org_qr(
+    org_id: str,
+    _staff_user: dict[str, Any] = Depends(require_staff),
+    repo: QueueRepository = Depends(get_repo),
+) -> OrgQrResponse:
+    qr_payload = queue_engine.get_org_qr(repo, org_id)
+    return OrgQrResponse(**qr_payload)
+
+
+@router.get("/{org_id}/stats", response_model=OrgStatsResponse)
+def get_org_stats(
+    org_id: str,
+    _staff_user: dict[str, Any] = Depends(require_staff),
+    repo: QueueRepository = Depends(get_repo),
+) -> OrgStatsResponse:
+    stats = queue_engine.get_org_stats(repo, org_id)
+    return OrgStatsResponse(**stats)

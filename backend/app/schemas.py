@@ -53,6 +53,26 @@ class CounterResponse(BaseModel):
     status: Literal["idle", "busy", "closed"]
 
 
+class OrgQrResponse(BaseModel):
+    qr_token: str
+    expires_in: int
+
+
+class CounterStatsResponse(BaseModel):
+    counter_id: str
+    service: str
+    status: Literal["idle", "busy", "closed"]
+    waiting: int
+    served_today: int
+    avg_service_seconds: int | float
+
+
+class OrgStatsResponse(BaseModel):
+    served_today: int
+    avg_wait_minutes: int | float
+    per_counter: list[CounterStatsResponse]
+
+
 class JoinQueueRequest(BaseModel):
     org_id: str = Field(..., min_length=1)
     service: str = Field(..., min_length=1)
