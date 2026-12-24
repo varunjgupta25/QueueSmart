@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { CheckCircle2, Clock, Monitor, RefreshCw, Users } from 'lucide-react';
-import { getOrgStats, getOrgs, subscribeQueue } from '../../api';
+import { getOrgStats, getOrgs, subscribeEvents, subscribeQueue } from '../../api';
 import { getErrorMessage } from '../../api/errorMessages';
 import { useAuth } from '../../auth/AuthContext';
 import { AlertBanner } from '../../components/AlertBanner';
@@ -72,22 +72,38 @@ export function OrgDashboardPage() {
     };
   }, []);
 
+  const serviceKey = Array.from(
+    new Set((stats?.per_counter || []).map((row) => row.service).filter(Boolean))
+  ).join(',');
+
   useEffect(() => {
     if (!selectedOrgId) return undefined;
     loadStats(selectedOrgId);
+    return undefined;
+  }, [selectedOrgId, loadStats]);
+
+  useEffect(() => {
+    if (!selectedOrgId) return undefined;
 
     const scheduleDebouncedRefresh = () => {
       if (debounceRef.current) clearTimeout(debounceRef.current);
       debounceRef.current = setTimeout(() => {
         loadStats(selectedOrgId, { silent: true });
-      }, 2000);
+      }, 500);
     };
 
-    const unsubs = ['cash', 'account', 'loan'].map((svc) =>
+    const serviceNames = serviceKey ? serviceKey.split(',') : [];
+    const unsubs = serviceNames.map((svc) =>
       subscribeQueue(selectedOrgId, svc, () => {
         scheduleDebouncedRefresh();
       })
     );
+
+    const unsubEvents = subscribeEvents(selectedOrgId, (evt) => {
+      if (evt.event === 'resync' || evt.event === 'called' || evt.event === 'skipped') {
+        scheduleDebouncedRefresh();
+      }
+    });
 
     return () => {
       if (debounceRef.current) {
@@ -95,8 +111,9 @@ export function OrgDashboardPage() {
         debounceRef.current = null;
       }
       unsubs.forEach((unsub) => unsub());
+      unsubEvents();
     };
-  }, [selectedOrgId, loadStats]);
+  }, [selectedOrgId, serviceKey, loadStats]);
 
   const handleLogout = () => {
     logout();

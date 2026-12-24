@@ -28,12 +28,14 @@ const ERROR_MESSAGES = {
     'Unable to reach the server. Please check your connection and try again.',
   SESSION_EXPIRED: () => 'Session expired. Please sign in again.',
   ALREADY_IN_QUEUE: () => 'You already have an active token in the queue.',
-  // TEMP: OUT_OF_RANGE and INVALID_QR messages align with Phase 4 mock & backend phase 4
-  OUT_OF_RANGE: () =>
-    'You appear to be outside the branch check-in radius. Move closer and try again.',
+  OUT_OF_RANGE: (err) =>
+    err?.error && /within\s+\d+/i.test(err.error)
+      ? `${err.error} Move closer and try again.`
+      : 'You appear to be outside the branch check-in radius. Move closer and try again.',
   INVALID_QR: () =>
     'Invalid entrance QR code. Please scan the branch entrance display again.',
-  EXPIRED_QR: () => 'QR expired, scan the screen again.',
+  EXPIRED_QR: () =>
+    'This entrance QR code expired. Scan the refreshed code on the entrance display.',
   ORG_NOT_FOUND: () => 'Selected branch was not found. Please pick another branch.',
   SERVICE_NOT_FOUND: () => 'Selected service is unavailable right now.',
   NOT_IN_QUEUE: () => 'No active queue token was found.',

@@ -1,4 +1,5 @@
 import { REALTIME } from '../config';
+import { handleUnauthorized } from './http';
 import { getMockServiceTokens, subscribeMockOrgEvents } from './mockQueueStore';
 
 const connectionsByOrg = new Map();
@@ -9,9 +10,22 @@ export function setRealtimeResyncHandler(handler) {
   resyncHandler = handler;
 }
 
-function buildWsUrl(orgId) {
+function getStoredToken() {
+  try {
+    return (
+      sessionStorage.getItem('queuesmart_tab_token') ||
+      localStorage.getItem('queuesmart_token') ||
+      null
+    );
+  } catch {
+    return null;
+  }
+}
+
+function buildWsUrl(orgId, token) {
   const base = (import.meta.env?.VITE_WS_URL || 'ws://localhost:8000').replace(/\/$/, '');
-  return `${base}/ws/${encodeURIComponent(orgId)}`;
+  const path = `${base}/ws/${encodeURIComponent(orgId)}`;
+  return token ? `${path}?token=${encodeURIComponent(token)}` : path;
 }
 
 function getReconnectDelayMs(attempt) {
@@ -143,7 +157,13 @@ function connectWs(entry) {
     return;
   }
 
-  const url = buildWsUrl(entry.orgId);
+  const token = getStoredToken();
+  if (!token) {
+    updateConnectionStatus(entry, 'offline');
+    return;
+  }
+
+  const url = buildWsUrl(entry.orgId, token);
   let socket;
   try {
     socket = new WebSocket(url);
@@ -170,12 +190,17 @@ function connectWs(entry) {
   };
 
   socket.onerror = () => {
-    console.warn(`[realtime] WebSocket error on ${url}`);
+    console.warn(`[realtime] WebSocket error for org ${entry.orgId}`);
   };
 
-  socket.onclose = () => {
+  socket.onclose = (closeEvent) => {
     if (entry.socket === socket) {
       entry.socket = null;
+    }
+    if (closeEvent?.code === 4401) {
+      updateConnectionStatus(entry, 'offline');
+      handleUnauthorized();
+      return;
     }
     if (entry.closedIntentionally || getActiveSubscriberCount(entry) === 0) {
       updateConnectionStatus(entry, 'offline');

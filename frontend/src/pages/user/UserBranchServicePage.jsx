@@ -52,6 +52,8 @@ export function UserBranchServicePage() {
     loadInitial();
   }, [loadInitial]);
 
+  const serviceKey = services.map((item) => item.service).join(',');
+
   useEffect(() => {
     if (!selectedOrgId) return undefined;
     let active = true;
@@ -68,17 +70,40 @@ export function UserBranchServicePage() {
         if (active) setLoadingServices(false);
       });
 
-    const serviceSubs = ['cash', 'account', 'loan'].map((svc) =>
+    return () => {
+      active = false;
+    };
+  }, [selectedOrgId]);
+
+  useEffect(() => {
+    if (!selectedOrgId || !serviceKey) return undefined;
+    let active = true;
+    let refreshTimer = null;
+    const serviceNames = serviceKey.split(',').filter(Boolean);
+
+    const scheduleServicesRefresh = () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        getServices(selectedOrgId)
+          .then((list) => {
+            if (active) setServices(list);
+          })
+          .catch(() => {
+            // Keep latest known service summaries if background refresh fails
+          });
+      }, 250);
+    };
+
+    const serviceSubs = serviceNames.map((svc) =>
       subscribeQueue(selectedOrgId, svc, ({ tokens }) => {
         if (!active) return;
         const waitingCount = tokens.filter((t) => t.status === 'waiting').length;
         setServices((prev) =>
           prev.map((item) =>
-            item.service === svc
-              ? { ...item, waiting: waitingCount, eta_minutes: waitingCount * 3 }
-              : item
+            item.service === svc ? { ...item, waiting: waitingCount } : item
           )
         );
+        scheduleServicesRefresh();
       })
     );
 
@@ -91,15 +116,18 @@ export function UserBranchServicePage() {
         if ('myToken' in evt) {
           setActiveToken(evt.myToken);
         }
+      } else if (evt.event === 'called' || evt.event === 'skipped') {
+        scheduleServicesRefresh();
       }
     });
 
     return () => {
       active = false;
+      if (refreshTimer) clearTimeout(refreshTimer);
       serviceSubs.forEach((unsub) => unsub());
       unsubEvents();
     };
-  }, [selectedOrgId]);
+  }, [selectedOrgId, serviceKey]);
 
   const handleSelectService = (service) => {
     unlockAlertAudio();

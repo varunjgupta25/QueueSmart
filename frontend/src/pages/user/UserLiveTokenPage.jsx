@@ -16,7 +16,7 @@ import { CircularProgress } from '../../components/CircularProgress';
 import { ConnectionBadge } from '../../components/ConnectionBadge';
 import { Navbar } from '../../components/Navbar';
 import { TokenCard } from '../../components/TokenCard';
-import { GRACE_SECONDS } from '../../config';
+import { GRACE_SECONDS, USE_MOCKS } from '../../config';
 import { useWakeLock } from '../../hooks/useWakeLock';
 import { playQueueAlertSound, triggerCallVibration } from '../../utils/alerts';
 import { formatTokenNumber, getServiceLabel } from '../../utils/formatters';
@@ -107,6 +107,23 @@ export function UserLiveTokenPage() {
             joined_at: ownUpdate.joined_at,
           })
         );
+      } else {
+        setToken((prev) => {
+          if (prev && (prev.status === 'called' || prev.status === 'serving')) {
+            getMyToken()
+              .then((latest) => {
+                if (!latest) {
+                  setToken((curr) =>
+                    curr && curr.id === tokenId && curr.status !== 'skipped'
+                      ? { ...curr, status: 'done', position: null, eta_minutes: 0 }
+                      : curr
+                  );
+                }
+              })
+              .catch(() => {});
+          }
+          return prev;
+        });
       }
     });
 
@@ -114,6 +131,13 @@ export function UserLiveTokenPage() {
       if (evt.event === 'resync') {
         if (evt.myToken && evt.myToken.id === tokenId) {
           setToken((prev) => mergeTokenForward(prev, evt.myToken));
+        } else if (evt.myToken === null) {
+          setToken((prev) => {
+            if (prev && (prev.status === 'called' || prev.status === 'serving')) {
+              return { ...prev, status: 'done', position: null, eta_minutes: 0 };
+            }
+            return null;
+          });
         }
         return;
       }
@@ -201,9 +225,25 @@ export function UserLiveTokenPage() {
     if (countdownSeconds <= 0) {
       if (!countdownExpiredRef.current && token.counter) {
         countdownExpiredRef.current = true;
-        skipToken(token.counter, token.org_id).catch(() => {
-          setToken((prev) => (prev ? { ...prev, status: 'skipped' } : prev));
-        });
+        if (USE_MOCKS) {
+          skipToken(token.counter, token.org_id).catch(() => {
+            setToken((prev) => (prev ? { ...prev, status: 'skipped' } : prev));
+          });
+        } else {
+          // Backend sweep loop auto-skips overdue called tokens and broadcasts 'skipped';
+          // reconcile via getMyToken in case the sweep occurs just after 120s.
+          setTimeout(() => {
+            getMyToken()
+              .then((latest) => {
+                if (!latest) {
+                  setToken((prev) =>
+                    prev && prev.status === 'called' ? { ...prev, status: 'skipped' } : prev
+                  );
+                }
+              })
+              .catch(() => {});
+          }, 6000);
+        }
       }
       return undefined;
     }

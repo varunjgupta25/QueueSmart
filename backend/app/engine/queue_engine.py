@@ -283,6 +283,39 @@ def get_org_counters(
     ]
 
 
+def get_org_queue(
+    repo: QueueRepository,
+    org_id: str,
+    service: str | None = None,
+    now: Callable[[], datetime] = utc_now,
+) -> list[dict[str, Any]]:
+    """Return today's active queue tokens for an org (optionally filtered by service)."""
+    org = repo.get_org(org_id)
+    if org is None:
+        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+
+    current_time = now()
+    expire_overdue_calls(repo, lambda: current_time)
+
+    counters = repo.list_counters_for_org(org_id)
+    services = (
+        [service]
+        if service
+        else sorted({str(c.get("service")) for c in counters if c.get("service")})
+    )
+
+    result: list[dict[str, Any]] = []
+    for svc in services:
+        active_tokens = sorted(
+            repo.list_today_active_tokens(org_id, svc, current_time),
+            key=lambda t: int(t.get("number", 0)),
+        )
+        stats = repo.get_service_stats(org_id, svc)
+        for tok in active_tokens:
+            result.append(build_token_response(tok, active_tokens, counters, stats))
+    return result
+
+
 def get_org_qr(
     repo: QueueRepository,
     org_id: str,

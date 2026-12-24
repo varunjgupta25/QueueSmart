@@ -14,6 +14,7 @@ import {
   mockLeaveQueue,
   mockSkipToken,
 } from './mockQueueStore';
+import { getMockServiceTokens } from './mockQueueStore';
 import {
   closeAllRealtime,
   setRealtimeResyncHandler,
@@ -199,7 +200,6 @@ export async function getOrgQr(orgId) {
   return request(`/api/orgs/${encodeURIComponent(orgId)}/qr`);
 }
 
-// TEMP: real call lands when backend org stats endpoint is swapped in
 export async function getOrgStats(orgId) {
   if (USE_MOCKS) {
     assertMockSessionValid();
@@ -207,6 +207,16 @@ export async function getOrgStats(orgId) {
     return mockGetOrgStats(orgId);
   }
   return request(`/api/orgs/${encodeURIComponent(orgId)}/stats`);
+}
+
+export async function getOrgQueue(orgId, service) {
+  if (USE_MOCKS) {
+    assertMockSessionValid();
+    await delay(120);
+    return getMockServiceTokens(orgId, service);
+  }
+  const query = service ? `?service=${encodeURIComponent(service)}` : '';
+  return request(`/api/orgs/${encodeURIComponent(orgId)}/queue${query}`);
 }
 
 setRealtimeResyncHandler(async (orgId) => {

@@ -481,3 +481,61 @@ def test_join_validation_order_expired_invalid_out_of_range_and_duplicate():
         )
         assert dup_res.status_code == 409
         assert dup_res.json()["code"] == "ALREADY_IN_QUEUE"
+
+
+def test_org_queue_endpoint_auth_and_service_filter():
+    repo = FakeRepository()
+    seed_database(repo)
+    app.dependency_overrides[get_repo] = lambda: repo
+
+    with TestClient(app) as client:
+        assert client.get(f"/api/orgs/{SEED_ORG['id']}/queue").status_code == 401
+        assert (
+            client.get(
+                f"/api/orgs/{SEED_ORG['id']}/queue", headers=_auth("u1@test.com", "user")
+            ).status_code
+            == 403
+        )
+        staff_headers = _auth("staff@test.com", "staff")
+        assert (
+            client.get("/api/orgs/missing/queue", headers=staff_headers).status_code
+            == 404
+        )
+
+        qr_token = client.get(
+            f"/api/orgs/{SEED_ORG['id']}/qr", headers=staff_headers
+        ).json()["qr_token"]
+        client.post(
+            "/api/queue/join",
+            headers=_auth("u1@test.com"),
+            json={
+                "org_id": SEED_ORG["id"],
+                "service": "cash",
+                "lat": SEED_ORG["lat"],
+                "lng": SEED_ORG["lng"],
+                "qr_token": qr_token,
+            },
+        )
+        client.post(
+            "/api/queue/join",
+            headers=_auth("u2@test.com"),
+            json={
+                "org_id": SEED_ORG["id"],
+                "service": "loan",
+                "lat": SEED_ORG["lat"],
+                "lng": SEED_ORG["lng"],
+                "qr_token": qr_token,
+            },
+        )
+
+        cash_only = client.get(
+            f"/api/orgs/{SEED_ORG['id']}/queue?service=cash", headers=staff_headers
+        )
+        assert cash_only.status_code == 200
+        assert [t["user_email"] for t in cash_only.json()] == ["u1@test.com"]
+
+        all_active = client.get(
+            f"/api/orgs/{SEED_ORG['id']}/queue", headers=staff_headers
+        )
+        assert all_active.status_code == 200
+        assert {t["service"] for t in all_active.json()} == {"cash", "loan"}

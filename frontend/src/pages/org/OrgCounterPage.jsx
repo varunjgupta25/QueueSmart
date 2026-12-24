@@ -4,6 +4,7 @@ import {
   callNext,
   completeToken,
   getCounters,
+  getOrgQueue,
   getOrgs,
   skipToken,
   subscribeEvents,
@@ -122,16 +123,49 @@ export function OrgCounterPage() {
     counters.find((c) => String(c.id) === String(selectedCounterId)) || null;
   const selectedService = selectedCounter?.service || '';
 
+  const refreshQueueSnapshot = useCallback(
+    (orgId, service) => {
+      if (!orgId || !service) return Promise.resolve();
+      return getOrgQueue(orgId, service)
+        .then((tokens) => {
+          setQueueTokens(Array.isArray(tokens) ? tokens : []);
+        })
+        .catch(() => {
+          // Keep existing tokens if background snapshot fails
+        })
+        .finally(() => {
+          setLoadingQueue(false);
+        });
+    },
+    []
+  );
+
   useEffect(() => {
     if (!selectedOrgId || !selectedService) return undefined;
+    let active = true;
     setLoadingQueue(true);
 
+    getOrgQueue(selectedOrgId, selectedService)
+      .then((tokens) => {
+        if (active && Array.isArray(tokens)) {
+          setQueueTokens(tokens);
+        }
+      })
+      .catch((err) => {
+        if (active) showToast('error', getErrorMessage(err, 'Failed to load queue.'));
+      })
+      .finally(() => {
+        if (active) setLoadingQueue(false);
+      });
+
     const unsubscribeQueue = subscribeQueue(selectedOrgId, selectedService, ({ tokens }) => {
+      if (!active) return;
       setQueueTokens(tokens);
       setLoadingQueue(false);
     });
 
     const unsubscribeEvents = subscribeEvents(selectedOrgId, (evt) => {
+      if (!active) return;
       if (evt.event === 'called') {
         setQueueTokens((prev) =>
           prev.map((t) =>
@@ -148,14 +182,17 @@ export function OrgCounterPage() {
         );
       } else if (evt.event === 'hello') {
         setLoadingQueue(false);
+      } else if (evt.event === 'resync') {
+        refreshQueueSnapshot(selectedOrgId, selectedService);
       }
     });
 
     return () => {
+      active = false;
       unsubscribeQueue();
       unsubscribeEvents();
     };
-  }, [selectedOrgId, selectedService]);
+  }, [selectedOrgId, selectedService, refreshQueueSnapshot, showToast]);
 
   const activeToken =
     queueTokens.find(
@@ -186,6 +223,7 @@ export function OrgCounterPage() {
   const handleCallNext = () =>
     runCounterAction('call', async () => {
       const called = await callNext(selectedCounter.id, selectedOrgId);
+      await refreshQueueSnapshot(selectedOrgId, selectedService);
       showToast(
         'success',
         `Called token ${formatTokenNumber(called)} to Counter ${selectedCounter.id}.`
@@ -196,6 +234,7 @@ export function OrgCounterPage() {
     runCounterAction('skip', async () => {
       const label = activeToken ? formatTokenNumber(activeToken) : '';
       await skipToken(selectedCounter.id, selectedOrgId);
+      await refreshQueueSnapshot(selectedOrgId, selectedService);
       showToast('info', `Skipped token ${label} at Counter ${selectedCounter.id}.`);
     });
 
@@ -203,6 +242,7 @@ export function OrgCounterPage() {
     runCounterAction('complete', async () => {
       const label = activeToken ? formatTokenNumber(activeToken) : '';
       await completeToken(selectedCounter.id, selectedOrgId);
+      await refreshQueueSnapshot(selectedOrgId, selectedService);
       showToast('success', `Completed token ${label} at Counter ${selectedCounter.id}.`);
     });
 

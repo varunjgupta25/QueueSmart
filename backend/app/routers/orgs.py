@@ -11,6 +11,7 @@ from app.schemas import (
     OrgResponse,
     OrgStatsResponse,
     ServiceSummaryResponse,
+    TokenResponse,
 )
 
 router = APIRouter(prefix="/api/orgs", tags=["orgs"])
@@ -53,6 +54,17 @@ def list_org_counters(
 ) -> list[CounterResponse]:
     counters = queue_engine.get_org_counters(repo, org_id)
     return [CounterResponse(**item) for item in counters]
+
+
+@router.get("/{org_id}/queue", response_model=list[TokenResponse])
+def list_org_queue(
+    org_id: str,
+    service: str | None = None,
+    _staff_user: dict[str, Any] = Depends(require_staff),
+    repo: QueueRepository = Depends(get_repo),
+) -> list[TokenResponse]:
+    tokens = queue_engine.get_org_queue(repo, org_id, service=service)
+    return [TokenResponse(**item) for item in tokens]
 
 
 @router.get("/{org_id}/qr", response_model=OrgQrResponse)

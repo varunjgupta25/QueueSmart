@@ -31,6 +31,7 @@ export function UserCheckInPage() {
   const [manualCode, setManualCode] = useState('');
   const [joining, setJoining] = useState(false);
   const [joinError, setJoinError] = useState('');
+  const [joinErrorCode, setJoinErrorCode] = useState('');
 
   // Dev-only location simulation override (unused in production builds)
   const [simOverride, setSimOverride] = useState(null);
@@ -115,6 +116,7 @@ export function UserCheckInPage() {
       unlockAlertAudio();
       setJoining(true);
       setJoinError('');
+      setJoinErrorCode('');
 
       try {
         await joinQueue({
@@ -132,11 +134,13 @@ export function UserCheckInPage() {
           navigate('/user/token', { replace: true });
           return;
         }
-        setJoinError(
-          getErrorMessage(err, 'Could not join, try again.', {
-            useFallbackOnUnknown: true,
-          })
-        );
+        const code = err?.code || '';
+        setJoinErrorCode(code);
+        if (code === 'INVALID_QR' || code === 'EXPIRED_QR') {
+          setScannerOpen(false);
+          setManualCode('');
+        }
+        setJoinError(getErrorMessage(err, 'Could not join, try again.'));
       } finally {
         setJoining(false);
       }
@@ -158,6 +162,7 @@ export function UserCheckInPage() {
   const handleOpenScanner = () => {
     unlockAlertAudio();
     setJoinError('');
+    setJoinErrorCode('');
     setScannerOpen(true);
   };
 
@@ -305,6 +310,31 @@ export function UserCheckInPage() {
                     title="Check-in error"
                     message={joinError}
                     className="w-full"
+                    action={
+                      joinErrorCode === 'OUT_OF_RANGE' ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSimOverride(null);
+                            liveLocation.retry();
+                          }}
+                          className="inline-flex items-center gap-1 px-sm py-xs rounded-sm border border-border bg-background font-label text-body-md text-on-surface hover:bg-surface"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Recheck location</span>
+                        </button>
+                      ) : joinErrorCode === 'INVALID_QR' || joinErrorCode === 'EXPIRED_QR' ? (
+                        <button
+                          type="button"
+                          onClick={handleOpenScanner}
+                          disabled={!canAttemptScan || joining}
+                          className="inline-flex items-center gap-1 px-sm py-xs rounded-sm border border-border bg-background font-label text-body-md text-on-surface hover:bg-surface disabled:opacity-50"
+                        >
+                          <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Rescan QR</span>
+                        </button>
+                      ) : null
+                    }
                   />
 
                   {!scannerOpen ? (
