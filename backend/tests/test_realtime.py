@@ -52,15 +52,20 @@ def _auth(email: str, role: str = "user") -> dict[str, str]:
 
 
 def _join(client: TestClient, email: str, service: str = "cash") -> dict:
+    qr_res = client.get(
+        f"/api/orgs/{SEED_ORG['id']}/qr",
+        headers=_auth("qr-helper@test.com", "staff"),
+    )
+    assert qr_res.status_code == 200
     res = client.post(
         "/api/queue/join",
         headers=_auth(email),
         json={
             "org_id": SEED_ORG["id"],
             "service": service,
-            "lat": 19.0,
-            "lng": 72.8,
-            "qr_token": "qr",
+            "lat": SEED_ORG["lat"],
+            "lng": SEED_ORG["lng"],
+            "qr_token": qr_res.json()["qr_token"],
         },
     )
     assert res.status_code == 200
@@ -331,7 +336,7 @@ def test_your_turn_soon_fires_once_at_threshold_crossing_only():
             assert ws_staff.receive_json()["event"] == "queue_update"
 
             # u1 leaves -> u5 moves to position 4, eta = 9 (<= 10) -> alert fires ONCE for u5 ONLY
-            leave_queue(repo, "u1@test.com", now=clock)
+            leave_queue(repo, "u1@test.com")
             assert ws_u5.receive_json() == {
                 "event": "your_turn_soon",
                 "token_id": t5["id"],
@@ -342,7 +347,7 @@ def test_your_turn_soon_fires_once_at_threshold_crossing_only():
             assert ws_staff.receive_json()["event"] == "queue_update"
 
             # u2 leaves -> u5 moves to position 3, eta = 6 -> NO second your_turn_soon
-            leave_queue(repo, "u2@test.com", now=clock)
+            leave_queue(repo, "u2@test.com")
             assert ws_u5.receive_json()["event"] == "queue_update"
             assert ws_staff.receive_json()["event"] == "queue_update"
 

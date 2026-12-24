@@ -83,3 +83,34 @@ def decode_access_token(token: str, secret: str | None = None) -> dict[str, Any]
             message="Invalid authentication token claims.",
         )
     return payload
+
+
+def create_qr_token(org_id: str, expires_at_ts: int, secret: str | None = None) -> str:
+    """Mint an HMAC-SHA256 signed entrance QR token bound to `org_id` and `expires_at_ts`."""
+    signing_key = (secret if secret is not None else require_jwt_secret()).encode("utf-8")
+    message = f"qr:{org_id}:{int(expires_at_ts)}".encode("utf-8")
+    sig = hmac.new(signing_key, message, hashlib.sha256).hexdigest()[:24]
+    return f"QS.{int(expires_at_ts)}.{sig}"
+
+
+def verify_qr_token(
+    org_id: str,
+    qr_token: str,
+    now_ts: int,
+    secret: str | None = None,
+) -> None:
+    """Validate entrance QR token signature (constant-time) and expiration."""
+    cleaned = (qr_token or "").strip()
+    parts = cleaned.split(".")
+    if len(parts) != 3 or parts[0] != "QS" or not parts[1].isdigit() or not parts[2]:
+        raise ApiError(403, "INVALID_QR", "Invalid entrance QR code.")
+
+    expires_at_ts = int(parts[1])
+    provided_sig = parts[2]
+    expected_sig = create_qr_token(org_id, expires_at_ts, secret=secret).split(".")[2]
+
+    if not hmac.compare_digest(expected_sig, provided_sig):
+        raise ApiError(403, "INVALID_QR", "Invalid entrance QR code.")
+
+    if now_ts >= expires_at_ts:
+        raise ApiError(403, "EXPIRED_QR", "Entrance QR code has expired. Please scan again.")

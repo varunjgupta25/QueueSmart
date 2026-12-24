@@ -1,14 +1,47 @@
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timezone
 import math
 from typing import Any
 
-from app.config import DEFAULT_SERVICE_SECONDS, ETA_WINDOW, GRACE_SECONDS
+from app.config import (
+    DEFAULT_SERVICE_SECONDS,
+    ETA_WINDOW,
+    GRACE_SECONDS,
+    QR_ROTATION_SECONDS,
+)
 from app.errors import ApiError
 from app.events import notify
 from app.repo import ACTIVE_TOKEN_STATUSES, QueueRepository, parse_iso_utc, to_iso_utc, utc_now
+from app.security import create_qr_token, verify_qr_token
 
 _MAX_CALL_NEXT_RETRIES = 10
+_EARTH_RADIUS_METERS = 6_371_000.0
+
+
+def _validate_coordinates(lat: float, lng: float) -> None:
+    if (
+        not math.isfinite(lat)
+        or not math.isfinite(lng)
+        or lat < -90.0
+        or lat > 90.0
+        or lng < -180.0
+        or lng > 180.0
+    ):
+        raise ApiError(400, "INVALID_COORDINATES", "Invalid latitude or longitude.")
+
+
+def _haversine_meters(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """Return great-circle distance in meters between two WGS84 coordinates."""
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    d_phi = math.radians(lat2 - lat1)
+    d_lambda = math.radians(lng2 - lng1)
+    a = (
+        math.sin(d_phi / 2.0) ** 2
+        + math.cos(phi1) * math.cos(phi2) * math.sin(d_lambda / 2.0) ** 2
+    )
+    c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
+    return _EARTH_RADIUS_METERS * c
 
 
 def should_alert(position: int, eta_minutes: int) -> bool:
@@ -240,14 +273,140 @@ def get_org_counters(
     ]
 
 
+def get_org_qr(
+    repo: QueueRepository,
+    org_id: str,
+    now: Callable[[], datetime] = utc_now,
+) -> dict[str, Any]:
+    """Generate a rotating 60-second signed QR check-in payload for the org."""
+    org = repo.get_org(org_id)
+    if org is None:
+        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+
+    current_time = now()
+    expires_at_ts = int(current_time.timestamp()) + QR_ROTATION_SECONDS
+    qr_token = create_qr_token(org_id=org_id, expires_at_ts=expires_at_ts)
+    return {
+        "qr_token": qr_token,
+        "expires_in": QR_ROTATION_SECONDS,
+    }
+
+
+def _is_today_token(token: dict[str, Any], current_time: datetime) -> bool:
+    today_str = current_time.astimezone(timezone.utc).strftime("%Y%m%d")
+    iso_prefix = current_time.astimezone(timezone.utc).strftime("%Y-%m-%d")
+    doc_date = token.get("date")
+    if doc_date is not None:
+        return doc_date == today_str
+    return str(token.get("joined_at") or "").startswith(iso_prefix)
+
+
+def get_org_stats(
+    repo: QueueRepository,
+    org_id: str,
+    now: Callable[[], datetime] = utc_now,
+) -> dict[str, Any]:
+    """Compute live org metrics and per-counter breakdown for the staff dashboard."""
+    org = repo.get_org(org_id)
+    if org is None:
+        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+
+    current_time = now()
+    expire_overdue_calls(repo, lambda: current_time)
+
+    counters = repo.list_counters_for_org(org_id)
+    tokens = repo.list_tokens_for_org(org_id)
+    today_tokens = [tok for tok in tokens if _is_today_token(tok, current_time)]
+    done_today = [tok for tok in today_tokens if tok.get("status") == "done"]
+
+    wait_seconds: list[float] = []
+    for tok in done_today:
+        joined_at = parse_iso_utc(tok.get("joined_at"))
+        called_at = parse_iso_utc(tok.get("called_at"))
+        if joined_at is not None and called_at is not None:
+            wait_seconds.append(max(0.0, (called_at - joined_at).total_seconds()))
+
+    if wait_seconds:
+        avg_wait_minutes: int | float = round(
+            sum(wait_seconds) / len(wait_seconds) / 60.0, 1
+        )
+    else:
+        waiting_etas: list[int] = []
+        active_today = [
+            tok for tok in today_tokens if tok.get("status") in ACTIVE_TOKEN_STATUSES
+        ]
+        stats_cache: dict[str, dict[str, Any] | None] = {}
+        for tok in active_today:
+            if tok.get("status") == "waiting":
+                svc = tok["service"]
+                if svc not in stats_cache:
+                    stats_cache[svc] = repo.get_service_stats(org_id, svc)
+                svc_active = [t for t in active_today if t.get("service") == svc]
+                resp = build_token_response(tok, svc_active, counters, stats_cache[svc])
+                waiting_etas.append(resp["eta_minutes"])
+        avg_wait_minutes = (
+            round(sum(waiting_etas) / len(waiting_etas), 1) if waiting_etas else 0
+        )
+
+    waiting_by_service: dict[str, int] = {}
+    for tok in today_tokens:
+        if tok.get("status") == "waiting":
+            svc = tok.get("service")
+            if svc:
+                waiting_by_service[svc] = waiting_by_service.get(svc, 0) + 1
+
+    per_counter: list[dict[str, Any]] = []
+    for counter in sorted(counters, key=lambda item: str(item.get("id", ""))):
+        counter_id = str(counter["id"])
+        service = counter["service"]
+        counter_done = [
+            tok for tok in done_today if str(tok.get("counter") or "") == counter_id
+        ]
+        durations: list[float] = []
+        for tok in counter_done:
+            called_at = parse_iso_utc(tok.get("called_at"))
+            completed_at = parse_iso_utc(tok.get("completed_at"))
+            if called_at is not None and completed_at is not None:
+                durations.append(max(0.0, (completed_at - called_at).total_seconds()))
+
+        if durations:
+            avg_service_seconds = int(round(sum(durations) / len(durations)))
+        else:
+            svc_stats = repo.get_service_stats(org_id, service)
+            recent = list((svc_stats or {}).get("recent_durations") or [])
+            avg_service_seconds = (
+                int(round(sum(recent) / len(recent))) if recent else 0
+            )
+
+        per_counter.append(
+            {
+                "counter_id": counter_id,
+                "service": service,
+                "status": counter["status"],
+                "waiting": waiting_by_service.get(service, 0),
+                "served_today": len(counter_done),
+                "avg_service_seconds": avg_service_seconds,
+            }
+        )
+
+    return {
+        "served_today": len(done_today),
+        "avg_wait_minutes": avg_wait_minutes,
+        "per_counter": per_counter,
+    }
+
+
 def join_queue(
     repo: QueueRepository,
     user_email: str,
     org_id: str,
     service: str,
+    lat: float,
+    lng: float,
+    qr_token: str,
     now: Callable[[], datetime] = utc_now,
 ) -> dict[str, Any]:
-    """Join a service queue and return the contract Token with real ETA."""
+    """Validate QR token & geofence, join a service queue, and return the contract Token."""
     org = repo.get_org(org_id)
     if org is None:
         raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
@@ -261,7 +420,18 @@ def join_queue(
             f"Service '{service}' is not offered by '{org_id}'.",
         )
 
+    _validate_coordinates(lat, lng)
     current_time = now()
+    verify_qr_token(org_id=org_id, qr_token=qr_token, now_ts=int(current_time.timestamp()))
+
+    distance_m = _haversine_meters(lat, lng, float(org["lat"]), float(org["lng"]))
+    if distance_m > float(org["radius_m"]):
+        raise ApiError(
+            403,
+            "OUT_OF_RANGE",
+            f"You must be within {org['radius_m']}m of the branch (currently {distance_m:.0f}m away).",
+        )
+
     token_doc = repo.create_token_atomic(
         user_email=user_email,
         org_id=org_id,

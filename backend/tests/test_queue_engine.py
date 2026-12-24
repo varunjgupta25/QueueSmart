@@ -62,15 +62,20 @@ def _auth(email: str, role: str = "user") -> dict[str, str]:
 
 
 def _join(client: TestClient, email: str, service: str = "cash") -> dict:
+    qr_res = client.get(
+        f"/api/orgs/{SEED_ORG['id']}/qr",
+        headers=_auth("qr-helper@test.com", "staff"),
+    )
+    assert qr_res.status_code == 200
     res = client.post(
         "/api/queue/join",
         headers=_auth(email),
         json={
             "org_id": SEED_ORG["id"],
             "service": service,
-            "lat": 19.0,
-            "lng": 72.8,
-            "qr_token": "qr",
+            "lat": SEED_ORG["lat"],
+            "lng": SEED_ORG["lng"],
+            "qr_token": qr_res.json()["qr_token"],
         },
     )
     assert res.status_code == 200
