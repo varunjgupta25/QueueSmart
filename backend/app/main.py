@@ -67,11 +67,20 @@ def _build_allowed_origins(client_url: str) -> list[str]:
     return origins
 
 
+_LAN_ORIGIN_REGEX = (
+    r"^https?://(?:"
+    r"192\.168\.\d{1,3}\.\d{1,3}|"
+    r"10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
+    r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}"
+    r"):5173$"
+)
+
 app = FastAPI(title="QueueSmart Backend", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_build_allowed_origins(settings.client_url),
+    allow_origin_regex=_LAN_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

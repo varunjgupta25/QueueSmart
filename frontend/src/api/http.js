@@ -1,4 +1,4 @@
-const API_BASE_URL = (import.meta.env?.VITE_API_URL || 'http://localhost:8000').replace(/\/$/, '');
+import { getApiBaseUrl } from '../config';
 
 const AUTH_EXEMPT_PATHS = new Set(['/api/auth/request-otp', '/api/auth/verify-otp']);
 const SESSION_EXPIRED_KEY = 'queuesmart_session_expired';
@@ -83,7 +83,7 @@ export async function request(path, options = {}) {
 
   let response;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, fetchOptions);
+    response = await fetch(`${getApiBaseUrl()}${path}`, fetchOptions);
   } catch {
     throw { error: 'Network error', code: 'NETWORK_ERROR' };
   }

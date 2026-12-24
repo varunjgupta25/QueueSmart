@@ -85,3 +85,41 @@ def test_validation_errors_return_contract_error_shape():
     body = response.json()
     assert body["code"] == "VALIDATION_ERROR"
     assert isinstance(body["error"], str) and body["error"]
+
+
+def test_cors_allows_localhost_and_lan_hotspot_origins_only():
+    app.dependency_overrides[get_repo] = lambda: FakeRepository()
+    allowed = (
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://192.168.137.1:5173",
+        "http://10.157.223.216:5173",
+        "http://172.16.5.10:5173",
+        "https://172.31.255.4:5173",
+    )
+    disallowed = (
+        "http://8.8.8.8:5173",
+        "http://172.32.0.1:5173",
+        "http://192.168.1.5:3000",
+    )
+    with TestClient(app) as client:
+        for origin in allowed:
+            res = client.options(
+                "/api/auth/request-otp",
+                headers={
+                    "Origin": origin,
+                    "Access-Control-Request-Method": "POST",
+                },
+            )
+            assert res.status_code == 200, f"Expected 200 for allowed origin {origin}"
+            assert res.headers.get("access-control-allow-origin") == origin
+
+        for origin in disallowed:
+            res = client.options(
+                "/api/auth/request-otp",
+                headers={
+                    "Origin": origin,
+                    "Access-Control-Request-Method": "POST",
+                },
+            )
+            assert res.status_code == 400, f"Expected 400 for disallowed origin {origin}"

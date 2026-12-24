@@ -1,4 +1,4 @@
-import { REALTIME } from '../config';
+import { REALTIME, getWsBaseUrl } from '../config';
 import { handleUnauthorized } from './http';
 import { getMockServiceTokens, subscribeMockOrgEvents } from './mockQueueStore';
 
@@ -23,7 +23,7 @@ function getStoredToken() {
 }
 
 function buildWsUrl(orgId, token) {
-  const base = (import.meta.env?.VITE_WS_URL || 'ws://localhost:8000').replace(/\/$/, '');
+  const base = getWsBaseUrl();
   const path = `${base}/ws/${encodeURIComponent(orgId)}`;
   return token ? `${path}?token=${encodeURIComponent(token)}` : path;
 }
