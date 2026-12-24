@@ -338,3 +338,146 @@ def test_org_stats_endpoint_auth_shape_and_metrics():
         body = res.json()
         assert set(body.keys()) == {"served_today", "avg_wait_minutes", "per_counter"}
         assert len(body["per_counter"]) == len(SEED_COUNTERS)
+
+
+def test_stats_and_counters_normalize_legacy_open_status_and_empty_states():
+    repo = FakeRepository()
+    repo.upsert_org(SEED_ORG)
+    repo.upsert_counter(
+        {
+            "id": "counter-mumbai-cash-1",
+            "org_id": SEED_ORG["id"],
+            "service": "cash",
+            "status": "open",
+        }
+    )
+    repo.upsert_counter(
+        {
+            "id": "counter-mumbai-loan-1",
+            "org_id": SEED_ORG["id"],
+            "service": "loan",
+            "status": "open",
+            "current_token_id": "tok-1",
+        }
+    )
+    # Token with malformed/empty timestamp should not crash stats
+    repo.tokens["bad-ts"] = {
+        "id": "bad-ts",
+        "user_email": "legacy@test.com",
+        "org_id": SEED_ORG["id"],
+        "service": "cash",
+        "number": 1,
+        "status": "done",
+        "joined_at": "",
+        "called_at": "not-a-timestamp",
+        "completed_at": None,
+        "counter": "counter-mumbai-cash-1",
+    }
+    app.dependency_overrides[get_repo] = lambda: repo
+
+    with TestClient(app) as client:
+        staff_headers = _auth("staff@test.com", "staff")
+        counters_res = client.get(f"/api/orgs/{SEED_ORG['id']}/counters", headers=staff_headers)
+        assert counters_res.status_code == 200
+        assert counters_res.json() == [
+            {"id": "counter-mumbai-cash-1", "service": "cash", "status": "idle"},
+            {"id": "counter-mumbai-loan-1", "service": "loan", "status": "busy"},
+        ]
+
+        stats_res = client.get(f"/api/orgs/{SEED_ORG['id']}/stats", headers=staff_headers)
+        assert stats_res.status_code == 200
+        stats_body = stats_res.json()
+        assert stats_body["served_today"] == 0
+        assert stats_body["avg_wait_minutes"] == 0
+        assert [c["status"] for c in stats_body["per_counter"]] == ["idle", "busy"]
+
+
+def test_join_validation_order_expired_invalid_out_of_range_and_duplicate():
+    repo = FakeRepository()
+    seed_database(repo)
+    app.dependency_overrides[get_repo] = lambda: repo
+
+    with TestClient(app) as client:
+        valid_qr = client.get(
+            f"/api/orgs/{SEED_ORG['id']}/qr",
+            headers=_auth("staff@test.com", "staff"),
+        ).json()["qr_token"]
+        expired_qr = create_qr_token(
+            SEED_ORG["id"],
+            expires_at_ts=int((utc_now() - timedelta(seconds=60)).timestamp()),
+            secret="test-jwt-secret-for-unit-tests-only",
+        )
+
+        # Valid QR + outside geofence -> 403 OUT_OF_RANGE
+        out_res = client.post(
+            "/api/queue/join",
+            headers=_auth("u1@test.com"),
+            json={
+                "org_id": SEED_ORG["id"],
+                "service": "cash",
+                "lat": 19.200,
+                "lng": 72.900,
+                "qr_token": valid_qr,
+            },
+        )
+        assert out_res.status_code == 403
+        assert out_res.json()["code"] == "OUT_OF_RANGE"
+
+        # Invalid QR -> 403 INVALID_QR
+        inv_res = client.post(
+            "/api/queue/join",
+            headers=_auth("u1@test.com"),
+            json={
+                "org_id": SEED_ORG["id"],
+                "service": "cash",
+                "lat": SEED_ORG["lat"],
+                "lng": SEED_ORG["lng"],
+                "qr_token": "QS.9999999999.badsignature",
+            },
+        )
+        assert inv_res.status_code == 403
+        assert inv_res.json()["code"] == "INVALID_QR"
+
+        # Expired QR -> 403 EXPIRED_QR
+        exp_res = client.post(
+            "/api/queue/join",
+            headers=_auth("u1@test.com"),
+            json={
+                "org_id": SEED_ORG["id"],
+                "service": "cash",
+                "lat": SEED_ORG["lat"],
+                "lng": SEED_ORG["lng"],
+                "qr_token": expired_qr,
+            },
+        )
+        assert exp_res.status_code == 403
+        assert exp_res.json()["code"] == "EXPIRED_QR"
+
+        # Valid QR + inside geofence -> 200 OK
+        ok_res = client.post(
+            "/api/queue/join",
+            headers=_auth("u1@test.com"),
+            json={
+                "org_id": SEED_ORG["id"],
+                "service": "cash",
+                "lat": SEED_ORG["lat"],
+                "lng": SEED_ORG["lng"],
+                "qr_token": valid_qr,
+            },
+        )
+        assert ok_res.status_code == 200
+
+        # Duplicate join -> 409 ALREADY_IN_QUEUE
+        dup_res = client.post(
+            "/api/queue/join",
+            headers=_auth("u1@test.com"),
+            json={
+                "org_id": SEED_ORG["id"],
+                "service": "loan",
+                "lat": SEED_ORG["lat"],
+                "lng": SEED_ORG["lng"],
+                "qr_token": valid_qr,
+            },
+        )
+        assert dup_res.status_code == 409
+        assert dup_res.json()["code"] == "ALREADY_IN_QUEUE"

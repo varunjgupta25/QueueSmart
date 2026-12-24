@@ -32,10 +32,15 @@ def parse_iso_utc(value: datetime | str | None) -> datetime | None:
         return None
     if isinstance(value, datetime):
         return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-    text = value.strip()
+    text = str(value).strip()
+    if not text:
+        return None
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
-    parsed = datetime.fromisoformat(text)
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
@@ -162,7 +167,7 @@ class FirestoreRepository:
 
     def list_counters_for_org(self, org_id: str) -> list[dict[str, Any]]:
         query = self._counters.where(filter=FieldFilter("org_id", "==", org_id))
-        return [snap.to_dict() for snap in query.stream()]
+        return [{"id": snap.id, **(snap.to_dict() or {})} for snap in query.stream()]
 
     def list_busy_counters(self) -> list[dict[str, Any]]:
         query = self._counters.where(filter=FieldFilter("status", "==", "busy"))

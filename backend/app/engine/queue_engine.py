@@ -66,11 +66,21 @@ def compute_eta_minutes(
     return int(math.ceil(people_ahead * avg_service_seconds / 60.0 / counters))
 
 
+def _normalize_counter_status(counter: dict[str, Any]) -> str:
+    """Normalize counter status to contract values (handles legacy Phase 1 'open' docs)."""
+    raw_status = str(counter.get("status") or "").strip().lower()
+    if raw_status in ("idle", "busy", "closed"):
+        return raw_status
+    if counter.get("current_token_id"):
+        return "busy"
+    return "idle"
+
+
 def _active_counter_count(counters: list[dict[str, Any]], service: str) -> int:
     count = sum(
         1
         for c in counters
-        if c.get("service") == service and c.get("status") != "closed"
+        if c.get("service") == service and _normalize_counter_status(c) != "closed"
     )
     return max(1, count)
 
@@ -265,9 +275,9 @@ def get_org_counters(
     counters = repo.list_counters_for_org(org_id)
     return [
         {
-            "id": counter["id"],
-            "service": counter["service"],
-            "status": counter["status"],
+            "id": str(counter.get("id") or ""),
+            "service": str(counter.get("service") or ""),
+            "status": _normalize_counter_status(counter),
         }
         for counter in sorted(counters, key=lambda item: str(item.get("id", "")))
     ]
@@ -338,7 +348,9 @@ def get_org_stats(
         stats_cache: dict[str, dict[str, Any] | None] = {}
         for tok in active_today:
             if tok.get("status") == "waiting":
-                svc = tok["service"]
+                svc = tok.get("service")
+                if not svc:
+                    continue
                 if svc not in stats_cache:
                     stats_cache[svc] = repo.get_service_stats(org_id, svc)
                 svc_active = [t for t in active_today if t.get("service") == svc]
@@ -357,8 +369,8 @@ def get_org_stats(
 
     per_counter: list[dict[str, Any]] = []
     for counter in sorted(counters, key=lambda item: str(item.get("id", ""))):
-        counter_id = str(counter["id"])
-        service = counter["service"]
+        counter_id = str(counter.get("id") or "")
+        service = str(counter.get("service") or "")
         counter_done = [
             tok for tok in done_today if str(tok.get("counter") or "") == counter_id
         ]
@@ -372,8 +384,11 @@ def get_org_stats(
         if durations:
             avg_service_seconds = int(round(sum(durations) / len(durations)))
         else:
-            svc_stats = repo.get_service_stats(org_id, service)
-            recent = list((svc_stats or {}).get("recent_durations") or [])
+            svc_stats = repo.get_service_stats(org_id, service) if service else None
+            raw_recent = (svc_stats or {}).get("recent_durations") or []
+            recent = [
+                float(x) for x in raw_recent if isinstance(x, (int, float))
+            ]
             avg_service_seconds = (
                 int(round(sum(recent) / len(recent))) if recent else 0
             )
@@ -382,7 +397,7 @@ def get_org_stats(
             {
                 "counter_id": counter_id,
                 "service": service,
-                "status": counter["status"],
+                "status": _normalize_counter_status(counter),
                 "waiting": waiting_by_service.get(service, 0),
                 "served_today": len(counter_done),
                 "avg_service_seconds": avg_service_seconds,
