@@ -56,7 +56,8 @@ export function OtpInput({
       {digits.map((digit, idx) => (
         <input
           key={idx}
-          id={idx === 0 ? id : undefined}
+          id={idx === 0 ? id : `${id}-${idx}`}
+          name={`otp-digit-${idx}`}
           ref={(el) => {
             inputRefs.current[idx] = el;
           }}

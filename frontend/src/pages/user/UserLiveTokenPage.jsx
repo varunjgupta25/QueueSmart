@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowLeft, Check, RotateCcw, Ticket, Volume2, VolumeX } from 'lucide-react';
+import { Check, RotateCcw, Ticket, Volume2, VolumeX } from 'lucide-react';
 import {
   getMyToken,
   getOrgs,
@@ -492,18 +492,9 @@ export function UserLiveTokenPage() {
 
         <main className="flex-1 px-md py-lg flex flex-col gap-md">
           <header className="flex items-center justify-between gap-sm">
-            <div className="flex items-center gap-xs min-w-0">
-              <Link
-                to="/user"
-                aria-label="Back to services"
-                className="inline-flex items-center justify-center w-[40px] h-[40px] rounded-md bg-surface text-on-surface border border-border hover:bg-background shrink-0"
-              >
-                <ArrowLeft className="w-5 h-5" aria-hidden="true" />
-              </Link>
-              <div className="min-w-0">
-                <p className="font-label text-label-md text-on-surface truncate">{orgName}</p>
-                <p className="font-body text-body-md text-muted">Live queue updates</p>
-              </div>
+            <div className="min-w-0">
+              <p className="font-label text-label-md text-on-surface truncate">{orgName}</p>
+              <p className="font-body text-body-md text-muted">Live queue updates</p>
             </div>
             <ConnectionBadge orgId={token.org_id} />
           </header>

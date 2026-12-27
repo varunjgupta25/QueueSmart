@@ -53,11 +53,23 @@ def seed_database(repo: QueueRepository) -> dict[str, object]:
     """Idempotently seed 1 Mumbai bank org, 3 counters, and 1 staff user."""
     org = repo.upsert_org(SEED_ORG)
     counters = [repo.upsert_counter(counter) for counter in SEED_COUNTERS]
+    now = utc_now()
     staff = repo.upsert_user(
         {
             **SEED_STAFF_USER,
-            "created_at": to_iso_utc(utc_now()),
+            "created_at": to_iso_utc(now),
         }
+    )
+    repo.upsert_org_staff_member(
+        SEED_ORG["id"],
+        {
+            "id": SEED_STAFF_USER["email"],
+            "email": SEED_STAFF_USER["email"],
+            "org_id": SEED_ORG["id"],
+            "role": "manager",
+            "active": True,
+            "added_at": to_iso_utc(now),
+        },
     )
     return {
         "org": org,

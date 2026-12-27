@@ -17,14 +17,14 @@ import { ConnectionBadge } from '../../components/ConnectionBadge';
 import { CounterPanel } from '../../components/CounterPanel';
 import { Navbar } from '../../components/Navbar';
 import { QueueList } from '../../components/QueueList';
-import { formatTokenNumber, getServiceLabel } from '../../utils/formatters';
+import { formatCounterLabel, formatTokenNumber, getServiceLabel } from '../../utils/formatters';
 
 const COUNTER_STORAGE_KEY = 'queuesmart_staff_counter_id';
 
 export const STAFF_NAV_LINKS = [
-  { to: '/org', label: 'Counter', end: true },
-  { to: '/org/entrance-qr', label: 'Entrance QR' },
   { to: '/org/dashboard', label: 'Dashboard' },
+  { to: '/org/counter', label: 'Counter' },
+  { to: '/org/entrance-qr', label: 'Entrance QR' },
 ];
 
 export function OrgCounterPage() {
@@ -82,42 +82,48 @@ export function OrgCounterPage() {
     };
   }, [showToast]);
 
-  useEffect(() => {
-    if (!selectedOrgId) return undefined;
-    let active = true;
-    setLoadingQueue(true);
-
-    getCounters(selectedOrgId)
-      .then((list) => {
-        if (!active) return;
-        setCounters(list);
-        if (list.length > 0) {
-          setSelectedCounterId((prev) => {
-            const matched = prev && list.some((c) => String(c.id) === String(prev));
-            const chosen = matched ? String(prev) : String(list[0].id);
+  const loadCountersForOrg = useCallback(
+    (orgId) => {
+      if (!orgId) return Promise.resolve();
+      return getCounters(orgId)
+        .then((list) => {
+          setCounters(list);
+          if (list.length > 0) {
+            setSelectedCounterId((prev) => {
+              const matched = prev && list.some((c) => String(c.id) === String(prev));
+              const chosen = matched ? String(prev) : String(list[0].id);
+              try {
+                sessionStorage.setItem(COUNTER_STORAGE_KEY, chosen);
+              } catch {
+                // Ignore storage errors
+              }
+              return chosen;
+            });
+          } else {
+            setSelectedCounterId('');
+            setQueueTokens([]);
             try {
-              sessionStorage.setItem(COUNTER_STORAGE_KEY, chosen);
+              sessionStorage.removeItem(COUNTER_STORAGE_KEY);
             } catch {
               // Ignore storage errors
             }
-            return chosen;
-          });
-        } else {
-          setSelectedCounterId('');
-          setQueueTokens([]);
-        }
-      })
-      .catch((err) => {
-        if (active) showToast('error', getErrorMessage(err, 'Failed to load counters.'));
-      })
-      .finally(() => {
-        if (active) setLoadingQueue(false);
-      });
+          }
+        })
+        .catch((err) => {
+          showToast('error', getErrorMessage(err, 'Failed to load counters.'));
+        });
+    },
+    [showToast]
+  );
 
-    return () => {
-      active = false;
-    };
-  }, [selectedOrgId, showToast]);
+  useEffect(() => {
+    if (!selectedOrgId) return undefined;
+    setLoadingQueue(true);
+    loadCountersForOrg(selectedOrgId).finally(() => {
+      setLoadingQueue(false);
+    });
+    return undefined;
+  }, [selectedOrgId, loadCountersForOrg]);
 
   const selectedCounter =
     counters.find((c) => String(c.id) === String(selectedCounterId)) || null;
@@ -139,6 +145,44 @@ export function OrgCounterPage() {
     },
     []
   );
+
+  useEffect(() => {
+    if (!selectedOrgId) return undefined;
+    let active = true;
+
+    const unsubscribeEvents = subscribeEvents(selectedOrgId, (evt) => {
+      if (!active) return;
+      if (evt.event === 'called') {
+        setQueueTokens((prev) =>
+          prev.map((t) =>
+            t.id === evt.token_id
+              ? { ...t, status: 'called', counter: String(evt.counter), position: 0, eta_minutes: 0 }
+              : t
+          )
+        );
+      } else if (evt.event === 'skipped') {
+        setQueueTokens((prev) =>
+          prev.map((t) =>
+            t.id === evt.token_id ? { ...t, status: 'skipped', position: null, eta_minutes: 0 } : t
+          )
+        );
+      } else if (evt.event === 'hello') {
+        setLoadingQueue(false);
+      } else if (evt.event === 'resync') {
+        loadCountersForOrg(selectedOrgId);
+        if (selectedService) {
+          refreshQueueSnapshot(selectedOrgId, selectedService);
+        }
+      } else if (evt.event === 'queue_update') {
+        loadCountersForOrg(selectedOrgId);
+      }
+    });
+
+    return () => {
+      active = false;
+      unsubscribeEvents();
+    };
+  }, [selectedOrgId, selectedService, loadCountersForOrg, refreshQueueSnapshot]);
 
   useEffect(() => {
     if (!selectedOrgId || !selectedService) return undefined;
@@ -164,35 +208,11 @@ export function OrgCounterPage() {
       setLoadingQueue(false);
     });
 
-    const unsubscribeEvents = subscribeEvents(selectedOrgId, (evt) => {
-      if (!active) return;
-      if (evt.event === 'called') {
-        setQueueTokens((prev) =>
-          prev.map((t) =>
-            t.id === evt.token_id
-              ? { ...t, status: 'called', counter: String(evt.counter), position: 0, eta_minutes: 0 }
-              : t
-          )
-        );
-      } else if (evt.event === 'skipped') {
-        setQueueTokens((prev) =>
-          prev.map((t) =>
-            t.id === evt.token_id ? { ...t, status: 'skipped', position: null, eta_minutes: 0 } : t
-          )
-        );
-      } else if (evt.event === 'hello') {
-        setLoadingQueue(false);
-      } else if (evt.event === 'resync') {
-        refreshQueueSnapshot(selectedOrgId, selectedService);
-      }
-    });
-
     return () => {
       active = false;
       unsubscribeQueue();
-      unsubscribeEvents();
     };
-  }, [selectedOrgId, selectedService, refreshQueueSnapshot, showToast]);
+  }, [selectedOrgId, selectedService, showToast]);
 
   const activeToken =
     queueTokens.find(
@@ -214,6 +234,10 @@ export function OrgCounterPage() {
       await fn();
     } catch (err) {
       showToast('error', getErrorMessage(err, 'Counter action failed.'));
+      await loadCountersForOrg(selectedOrgId);
+      if (selectedService) {
+        await refreshQueueSnapshot(selectedOrgId, selectedService);
+      }
     } finally {
       actionLockRef.current = false;
       setActionLoading('');
@@ -223,10 +247,11 @@ export function OrgCounterPage() {
   const handleCallNext = () =>
     runCounterAction('call', async () => {
       const called = await callNext(selectedCounter.id, selectedOrgId);
+      await loadCountersForOrg(selectedOrgId);
       await refreshQueueSnapshot(selectedOrgId, selectedService);
       showToast(
         'success',
-        `Called token ${formatTokenNumber(called)} to Counter ${selectedCounter.id}.`
+        `Called token ${formatTokenNumber(called)} to ${formatCounterLabel(selectedCounter)}.`
       );
     });
 
@@ -234,16 +259,18 @@ export function OrgCounterPage() {
     runCounterAction('skip', async () => {
       const label = activeToken ? formatTokenNumber(activeToken) : '';
       await skipToken(selectedCounter.id, selectedOrgId);
+      await loadCountersForOrg(selectedOrgId);
       await refreshQueueSnapshot(selectedOrgId, selectedService);
-      showToast('info', `Skipped token ${label} at Counter ${selectedCounter.id}.`);
+      showToast('info', `Skipped token ${label} at ${formatCounterLabel(selectedCounter)}.`);
     });
 
   const handleComplete = () =>
     runCounterAction('complete', async () => {
       const label = activeToken ? formatTokenNumber(activeToken) : '';
       await completeToken(selectedCounter.id, selectedOrgId);
+      await loadCountersForOrg(selectedOrgId);
       await refreshQueueSnapshot(selectedOrgId, selectedService);
-      showToast('success', `Completed token ${label} at Counter ${selectedCounter.id}.`);
+      showToast('success', `Completed token ${label} at ${formatCounterLabel(selectedCounter)}.`);
     });
 
   const handleCounterSelect = (value) => {
@@ -286,9 +313,11 @@ export function OrgCounterPage() {
           className="bg-surface border border-border rounded-lg p-lg shadow-sm flex flex-wrap items-end justify-between gap-md"
         >
           <div className="flex flex-wrap items-end gap-md">
-            <label className="flex flex-col gap-xs min-w-[260px]">
+            <label className="flex flex-col gap-xs min-w-[260px]" htmlFor="staff-branch-select">
               <span className="font-label text-label-md text-on-surface">Branch</span>
               <select
+                id="staff-branch-select"
+                name="org_id"
                 value={selectedOrgId}
                 onChange={(e) => setSelectedOrgId(e.target.value)}
                 disabled={loadingInit}
@@ -302,9 +331,11 @@ export function OrgCounterPage() {
               </select>
             </label>
 
-            <label className="flex flex-col gap-xs min-w-[260px]">
+            <label className="flex flex-col gap-xs min-w-[260px]" htmlFor="staff-counter-select">
               <span className="font-label text-label-md text-on-surface">Counter</span>
               <select
+                id="staff-counter-select"
+                name="counter_id"
                 value={selectedCounterId}
                 onChange={(e) => handleCounterSelect(e.target.value)}
                 disabled={loadingInit || counters.length === 0}
@@ -312,7 +343,7 @@ export function OrgCounterPage() {
               >
                 {counters.map((counter) => (
                   <option key={counter.id} value={String(counter.id)}>
-                    Counter {counter.id} — {getServiceLabel(counter.service)}
+                    {formatCounterLabel(counter)} — {getServiceLabel(counter.service)}
                   </option>
                 ))}
               </select>
@@ -322,7 +353,7 @@ export function OrgCounterPage() {
           <div className="flex items-center gap-sm">
             {selectedCounter && (
               <span className="inline-flex items-center px-md py-xs rounded-full bg-primary-soft text-primary font-label text-label-md">
-                Counter {selectedCounter.id} · {getServiceLabel(selectedCounter.service)}
+                {formatCounterLabel(selectedCounter)} · {getServiceLabel(selectedCounter.service)}
               </span>
             )}
             <ConnectionBadge orgId={selectedOrgId} />

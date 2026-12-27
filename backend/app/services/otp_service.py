@@ -7,6 +7,7 @@ from app.errors import ApiError
 from app.mailer import send_otp
 from app.repo import QueueRepository, to_iso_utc, utc_now
 from app.security import generate_otp, hash_otp, verify_otp_hash
+from app.services.staff_auth import resolve_effective_role
 
 
 def _normalize_email(email: str) -> str:
@@ -145,7 +146,16 @@ class OtpService:
 
         if verify_otp_hash(normalized, cleaned_otp, str(otp_hash)):
             self._repo.delete_otp(normalized)
-            return self._repo.get_or_create_user(normalized, default_role="user")
+            user = self._repo.get_or_create_user(normalized, default_role="user")
+            effective_role = resolve_effective_role(
+                self._repo,
+                normalized,
+                stored_user=user,
+                jwt_role=str(user.get("role", "user")),
+            )
+            if effective_role != user.get("role"):
+                user = self._repo.upsert_user({**user, "role": effective_role})
+            return user
 
         attempts = int(record.get("attempts", 0)) + 1
         record["attempts"] = attempts

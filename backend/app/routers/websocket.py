@@ -7,6 +7,7 @@ from app.deps import get_repo
 from app.realtime.manager import manager
 from app.repo import QueueRepository
 from app.security import decode_access_token
+from app.services.staff_auth import resolve_effective_role
 
 router = APIRouter()
 
@@ -59,7 +60,9 @@ async def organization_websocket(
         payload = decode_access_token(token)
         email = payload["email"]
         stored = repo.get_user(email)
-        role = stored.get("role", payload["role"]) if stored is not None else payload["role"]
+        role = resolve_effective_role(
+            repo, email, stored_user=stored, jwt_role=str(payload["role"])
+        )
     except Exception:
         await websocket.accept()
         await websocket.close(code=4401)

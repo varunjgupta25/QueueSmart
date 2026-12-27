@@ -1,14 +1,38 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { CheckCircle2, Clock, Monitor, RefreshCw, Users } from 'lucide-react';
-import { getOrgStats, getOrgs, subscribeEvents, subscribeQueue } from '../../api';
+import {
+  CheckCircle2,
+  Clock,
+  Monitor,
+  Plus,
+  RefreshCw,
+  Trash2,
+  UserPlus,
+  Users,
+} from 'lucide-react';
+import {
+  addOrgStaff,
+  createCounter,
+  dropCounter,
+  getOrgStaff,
+  getOrgStats,
+  getOrgs,
+  removeOrgStaff,
+  subscribeEvents,
+  subscribeQueue,
+} from '../../api';
 import { getErrorMessage } from '../../api/errorMessages';
 import { useAuth } from '../../auth/AuthContext';
 import { AlertBanner } from '../../components/AlertBanner';
 import { ConnectionBadge } from '../../components/ConnectionBadge';
 import { Navbar } from '../../components/Navbar';
 import { StatusBadge } from '../../components/StatusBadge';
-import { formatEstimatedWait, getServiceLabel, maskEmail } from '../../utils/formatters';
+import {
+  SERVICE_METADATA,
+  formatEstimatedWait,
+  getServiceLabel,
+  maskEmail,
+} from '../../utils/formatters';
 import { STAFF_NAV_LINKS } from './OrgCounterPage';
 
 function formatSeconds(totalSeconds) {
@@ -28,7 +52,22 @@ export function OrgDashboardPage() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
+  const [actionNotice, setActionNotice] = useState('');
   const [lastUpdated, setLastUpdated] = useState(null);
+
+  const [newService, setNewService] = useState('cash');
+  const [newLabel, setNewLabel] = useState('');
+  const [newCounterId, setNewCounterId] = useState('');
+  const [creating, setCreating] = useState(false);
+  const [confirmDropId, setConfirmDropId] = useState('');
+  const [droppingId, setDroppingId] = useState('');
+
+  const [staffList, setStaffList] = useState([]);
+  const [staffEmail, setStaffEmail] = useState('');
+  const [staffRole, setStaffRole] = useState('staff');
+  const [addingStaff, setAddingStaff] = useState(false);
+  const [confirmRemoveEmail, setConfirmRemoveEmail] = useState('');
+  const [removingEmail, setRemovingEmail] = useState('');
 
   const debounceRef = useRef(null);
 
@@ -38,9 +77,19 @@ export function OrgDashboardPage() {
     setRefreshing(true);
     setErrorMessage('');
     try {
-      const data = await getOrgStats(orgId);
+      const [data, staff] = await Promise.all([
+        getOrgStats(orgId),
+        getOrgStaff(orgId).catch(() => []),
+      ]);
       setStats(data);
+      setStaffList(Array.isArray(staff) ? staff : []);
       setLastUpdated(new Date());
+      setConfirmDropId((prev) =>
+        prev && (data?.per_counter || []).some((row) => row.counter_id === prev) ? prev : ''
+      );
+      setConfirmRemoveEmail((prev) =>
+        prev && (Array.isArray(staff) ? staff : []).some((s) => s.email === prev) ? prev : ''
+      );
     } catch (err) {
       setErrorMessage(getErrorMessage(err, 'Unable to load dashboard stats.'));
     } finally {
@@ -92,15 +141,13 @@ export function OrgDashboardPage() {
       }, 500);
     };
 
-    const serviceNames = serviceKey ? serviceKey.split(',') : [];
-    const unsubs = serviceNames.map((svc) =>
-      subscribeQueue(selectedOrgId, svc, () => {
-        scheduleDebouncedRefresh();
-      })
-    );
-
     const unsubEvents = subscribeEvents(selectedOrgId, (evt) => {
-      if (evt.event === 'resync' || evt.event === 'called' || evt.event === 'skipped') {
+      if (
+        evt.event === 'resync' ||
+        evt.event === 'called' ||
+        evt.event === 'skipped' ||
+        evt.event === 'queue_update'
+      ) {
         scheduleDebouncedRefresh();
       }
     });
@@ -110,8 +157,29 @@ export function OrgDashboardPage() {
         clearTimeout(debounceRef.current);
         debounceRef.current = null;
       }
-      unsubs.forEach((unsub) => unsub());
       unsubEvents();
+    };
+  }, [selectedOrgId, loadStats]);
+
+  useEffect(() => {
+    if (!selectedOrgId || !serviceKey) return undefined;
+
+    const scheduleDebouncedRefresh = () => {
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+      debounceRef.current = setTimeout(() => {
+        loadStats(selectedOrgId, { silent: true });
+      }, 500);
+    };
+
+    const serviceNames = serviceKey.split(',');
+    const unsubs = serviceNames.map((svc) =>
+      subscribeQueue(selectedOrgId, svc, () => {
+        scheduleDebouncedRefresh();
+      })
+    );
+
+    return () => {
+      unsubs.forEach((unsub) => unsub());
     };
   }, [selectedOrgId, serviceKey, loadStats]);
 
@@ -120,6 +188,94 @@ export function OrgDashboardPage() {
     navigate('/org/login', { replace: true });
   };
 
+  const handleCreateCounter = async (e) => {
+    e.preventDefault();
+    if (!selectedOrgId || creating) return;
+    setCreating(true);
+    setErrorMessage('');
+    setActionNotice('');
+    try {
+      const created = await createCounter(selectedOrgId, {
+        service: newService,
+        counter_id: newCounterId.trim() || undefined,
+        label: newLabel.trim() || undefined,
+      });
+      setNewLabel('');
+      setNewCounterId('');
+      setActionNotice(
+        `Created ${created.label || `Counter ${created.id}`} for ${getServiceLabel(created.service)}.`
+      );
+      await loadStats(selectedOrgId, { silent: true });
+    } catch (err) {
+      setErrorMessage(getErrorMessage(err, 'Unable to create counter.'));
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleConfirmDrop = async (counterId) => {
+    if (!selectedOrgId || droppingId) return;
+    setDroppingId(counterId);
+    setErrorMessage('');
+    setActionNotice('');
+    try {
+      await dropCounter(selectedOrgId, counterId);
+      setConfirmDropId('');
+      setActionNotice(`Dropped counter ${counterId}.`);
+      await loadStats(selectedOrgId, { silent: true });
+    } catch (err) {
+      setErrorMessage(getErrorMessage(err, 'Unable to drop counter.'));
+    } finally {
+      setDroppingId('');
+    }
+  };
+
+  const handleAddStaff = async (e) => {
+    e.preventDefault();
+    const cleaned = staffEmail.trim().toLowerCase();
+    if (!selectedOrgId || addingStaff) return;
+    if (!cleaned || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleaned)) {
+      setErrorMessage('Please enter a valid staff email address.');
+      return;
+    }
+    setAddingStaff(true);
+    setErrorMessage('');
+    setActionNotice('');
+    try {
+      const added = await addOrgStaff(selectedOrgId, {
+        email: cleaned,
+        role: staffRole,
+      });
+      setStaffEmail('');
+      setStaffRole('staff');
+      setActionNotice(`Added ${added.email} (${added.role}) to branch staff.`);
+      await loadStats(selectedOrgId, { silent: true });
+    } catch (err) {
+      setErrorMessage(getErrorMessage(err, 'Unable to add staff member.'));
+    } finally {
+      setAddingStaff(false);
+    }
+  };
+
+  const handleConfirmRemoveStaff = async (email) => {
+    if (!selectedOrgId || removingEmail) return;
+    setRemovingEmail(email);
+    setErrorMessage('');
+    setActionNotice('');
+    try {
+      await removeOrgStaff(selectedOrgId, email);
+      setConfirmRemoveEmail('');
+      setActionNotice(`Removed ${email} from branch staff.`);
+      await loadStats(selectedOrgId, { silent: true });
+    } catch (err) {
+      setErrorMessage(getErrorMessage(err, 'Unable to remove staff member.'));
+    } finally {
+      setRemovingEmail('');
+    }
+  };
+
+  const activeManagerCount = staffList.filter((m) => m.role === 'manager').length;
+
   const perCounter = stats?.per_counter || [];
   const apiPerService = stats?.per_service || [];
 
@@ -127,31 +283,31 @@ export function OrgDashboardPage() {
   const waitingByService =
     apiPerService.length > 0
       ? apiPerService.map((item) => ({
-          service: item.service,
-          waiting: item.waiting || 0,
-          active_counters: item.active_counters || 0,
-          avg_service_seconds: item.avg_service_seconds || 0,
-          estimated_wait_seconds: item.estimated_wait_seconds || 0,
-          estimated_wait_minutes: item.estimated_wait_minutes || 0,
-        }))
+        service: item.service,
+        waiting: item.waiting || 0,
+        active_counters: item.active_counters || 0,
+        avg_service_seconds: item.avg_service_seconds || 0,
+        estimated_wait_seconds: item.estimated_wait_seconds || 0,
+        estimated_wait_minutes: item.estimated_wait_minutes || 0,
+      }))
       : (() => {
-          const map = new Map();
-          for (const row of perCounter) {
-            if (!map.has(row.service)) {
-              map.set(row.service, {
-                service: row.service,
-                waiting: row.waiting || 0,
-                active_counters: row.status !== 'closed' ? 1 : 0,
-                avg_service_seconds: row.avg_service_seconds || 0,
-                estimated_wait_seconds: row.estimated_wait_seconds || 0,
-                estimated_wait_minutes: row.estimated_wait_minutes || 0,
-              });
-            } else if (row.status !== 'closed') {
-              map.get(row.service).active_counters += 1;
-            }
+        const map = new Map();
+        for (const row of perCounter) {
+          if (!map.has(row.service)) {
+            map.set(row.service, {
+              service: row.service,
+              waiting: row.waiting || 0,
+              active_counters: row.status !== 'closed' ? 1 : 0,
+              avg_service_seconds: row.avg_service_seconds || 0,
+              estimated_wait_seconds: row.estimated_wait_seconds || 0,
+              estimated_wait_minutes: row.estimated_wait_minutes || 0,
+            });
+          } else if (row.status !== 'closed') {
+            map.get(row.service).active_counters += 1;
           }
-          return Array.from(map.values());
-        })();
+        }
+        return Array.from(map.values());
+      })();
   const totalWaiting = waitingByService.reduce((sum, item) => sum + item.waiting, 0);
   const maxWaiting = Math.max(1, ...waitingByService.map((item) => item.waiting));
   const activeCountersCount = perCounter.filter((c) => c.status !== 'closed').length;
@@ -181,6 +337,8 @@ export function OrgDashboardPage() {
           <div className="flex flex-wrap items-center gap-sm">
             {orgs.length > 0 && (
               <select
+                id="dashboard-branch-select"
+                name="org_id"
                 aria-label="Branch"
                 value={selectedOrgId}
                 onChange={(e) => setSelectedOrgId(e.target.value)}
@@ -212,6 +370,7 @@ export function OrgDashboardPage() {
         </header>
 
         <AlertBanner variant="error" title="Dashboard error" message={errorMessage} />
+        <AlertBanner variant="success" title="Counter updated" message={actionNotice} />
 
         {loading ? (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-lg">
@@ -286,9 +445,9 @@ export function OrgDashboardPage() {
                       item.waiting === 0
                         ? '0 min'
                         : formatEstimatedWait({
-                            estimated_wait_seconds: item.estimated_wait_seconds,
-                            estimated_wait_minutes: item.estimated_wait_minutes,
-                          });
+                          estimated_wait_seconds: item.estimated_wait_seconds,
+                          estimated_wait_minutes: item.estimated_wait_minutes,
+                        });
                     return (
                       <div key={item.service} className="flex flex-col gap-xs">
                         <div className="flex flex-wrap items-center justify-between gap-sm">
@@ -314,14 +473,82 @@ export function OrgDashboardPage() {
               )}
             </section>
 
-            {/* Per-Counter Table */}
+            {/* Create Counter + Per-Counter Table */}
             <section
               aria-label="Per-counter breakdown"
               className="bg-surface border border-border rounded-lg p-lg shadow-sm flex flex-col gap-md"
             >
-              <h2 className="font-title text-title-md text-on-surface">Counter status</h2>
+              <div className="flex flex-wrap items-center justify-between gap-md">
+                <h2 className="font-title text-title-md text-on-surface">Counter status</h2>
+              </div>
+
+              <form
+                onSubmit={handleCreateCounter}
+                className="p-md rounded-md bg-background border border-border flex flex-wrap items-end gap-sm"
+              >
+                <label className="flex flex-col gap-1 min-w-[160px]" htmlFor="new-counter-service">
+                  <span className="font-label text-body-md text-muted">Service</span>
+                  <select
+                    id="new-counter-service"
+                    name="service"
+                    value={newService}
+                    onChange={(e) => setNewService(e.target.value)}
+                    disabled={creating}
+                    className="h-[40px] px-sm rounded-md bg-surface border border-border text-body-md text-on-surface focus:border-primary focus:outline-none"
+                  >
+                    {Array.from(
+                      new Set([
+                        ...Object.keys(SERVICE_METADATA),
+                        ...waitingByService.map((item) => item.service),
+                      ])
+                    ).map((svcKey) => (
+                      <option key={svcKey} value={svcKey}>
+                        {getServiceLabel(svcKey)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="flex flex-col gap-1 flex-1 min-w-[180px]" htmlFor="new-counter-label">
+                  <span className="font-label text-body-md text-muted">Label (optional)</span>
+                  <input
+                    id="new-counter-label"
+                    name="label"
+                    type="text"
+                    placeholder="e.g. Express Cash"
+                    value={newLabel}
+                    onChange={(e) => setNewLabel(e.target.value)}
+                    disabled={creating}
+                    className="h-[40px] px-sm rounded-md bg-surface border border-border text-body-md text-on-surface placeholder:text-muted focus:border-primary focus:outline-none"
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1 min-w-[180px]" htmlFor="new-counter-id">
+                  <span className="font-label text-body-md text-muted">Counter ID (optional)</span>
+                  <input
+                    id="new-counter-id"
+                    name="counter_id"
+                    type="text"
+                    placeholder="Auto-generated if blank"
+                    value={newCounterId}
+                    onChange={(e) => setNewCounterId(e.target.value)}
+                    disabled={creating}
+                    className="h-[40px] px-sm rounded-md bg-surface border border-border text-body-md text-on-surface placeholder:text-muted focus:border-primary focus:outline-none"
+                  />
+                </label>
+
+                <button
+                  type="submit"
+                  disabled={creating || !selectedOrgId}
+                  className="inline-flex items-center gap-xs h-[40px] px-md rounded-md bg-primary text-on-primary font-label text-label-md hover:opacity-95 disabled:opacity-60"
+                >
+                  <Plus className="w-4 h-4" aria-hidden="true" />
+                  <span>{creating ? 'Creating...' : 'Create counter'}</span>
+                </button>
+              </form>
+
               {perCounter.length === 0 ? (
-                <p className="font-body text-body-md text-muted">No counters configured.</p>
+                <p className="font-body text-body-md text-muted">No active counters configured.</p>
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse">
@@ -332,34 +559,224 @@ export function OrgDashboardPage() {
                         <th className="py-sm px-md font-label text-label-md">Status</th>
                         <th className="py-sm px-md font-label text-label-md">Waiting</th>
                         <th className="py-sm px-md font-label text-label-md">Served today</th>
-                        <th className="py-sm pl-md font-label text-label-md text-right">
+                        <th className="py-sm px-md font-label text-label-md text-right">
                           Avg service time
                         </th>
+                        <th className="py-sm pl-md font-label text-label-md text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-border">
-                      {perCounter.map((row) => (
-                        <tr key={row.counter_id}>
-                          <td className="py-md pr-md font-label text-label-md text-on-surface tabular-nums">
-                            Counter {row.counter_id}
-                          </td>
-                          <td className="py-md px-md font-body text-body-md text-on-surface">
-                            {getServiceLabel(row.service)}
-                          </td>
-                          <td className="py-md px-md">
-                            <StatusBadge status={row.status} />
-                          </td>
-                          <td className="py-md px-md font-body text-body-md text-on-surface tabular-nums">
-                            {row.waiting}
-                          </td>
-                          <td className="py-md px-md font-body text-body-md text-on-surface tabular-nums">
-                            {row.served_today}
-                          </td>
-                          <td className="py-md pl-md font-body text-body-md text-muted text-right tabular-nums">
-                            {formatSeconds(row.avg_service_seconds)}
-                          </td>
-                        </tr>
-                      ))}
+                      {perCounter.map((row) => {
+                        const isBusy = row.status === 'busy';
+                        const activeForService = perCounter.filter(
+                          (c) => c.service === row.service && c.status !== 'closed'
+                        ).length;
+                        const isLastForService = activeForService <= 1;
+                        const isConfirming = confirmDropId === row.counter_id;
+
+                        return (
+                          <tr key={row.counter_id}>
+                            <td className="py-md pr-md font-label text-label-md text-on-surface tabular-nums">
+                              {row.label ? `${row.label} (${row.counter_id})` : `Counter ${row.counter_id}`}
+                            </td>
+                            <td className="py-md px-md font-body text-body-md text-on-surface">
+                              {getServiceLabel(row.service)}
+                            </td>
+                            <td className="py-md px-md">
+                              <StatusBadge status={row.status} />
+                            </td>
+                            <td className="py-md px-md font-body text-body-md text-on-surface tabular-nums">
+                              {row.waiting}
+                            </td>
+                            <td className="py-md px-md font-body text-body-md text-on-surface tabular-nums">
+                              {row.served_today}
+                            </td>
+                            <td className="py-md px-md font-body text-body-md text-muted text-right tabular-nums">
+                              {formatSeconds(row.avg_service_seconds)}
+                            </td>
+                            <td className="py-md pl-md text-right">
+                              {isConfirming ? (
+                                <div className="inline-flex flex-wrap items-center justify-end gap-xs">
+                                  {isLastForService && (
+                                    <span className="font-body text-body-md text-warning">
+                                      {row.waiting > 0
+                                        ? `Last counter for ${row.service} (${row.waiting} waiting)!`
+                                        : `Last counter for ${row.service}!`}
+                                    </span>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleConfirmDrop(row.counter_id)}
+                                    disabled={droppingId === row.counter_id}
+                                    className="px-sm py-1 rounded-sm bg-danger text-on-primary font-label text-body-md disabled:opacity-60"
+                                  >
+                                    {droppingId === row.counter_id ? 'Dropping...' : 'Confirm'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDropId('')}
+                                    className="px-sm py-1 rounded-sm border border-border bg-background text-on-surface font-label text-body-md"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  title={
+                                    isBusy
+                                      ? 'Finish or skip the active token before dropping'
+                                      : 'Drop counter'
+                                  }
+                                  onClick={() => setConfirmDropId(row.counter_id)}
+                                  className="inline-flex items-center gap-1 px-sm py-1 rounded-sm border border-danger/40 text-danger font-label text-body-md hover:bg-background disabled:opacity-40 disabled:border-border disabled:text-muted disabled:cursor-not-allowed"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                                  <span>{isBusy ? 'Serving' : 'Drop'}</span>
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+
+            {/* Staff / Employee Management */}
+            <section
+              aria-label="Staff members"
+              className="bg-surface border border-border rounded-lg p-lg shadow-sm flex flex-col gap-md"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-md">
+                <h2 className="font-title text-title-md text-on-surface">Staff Members</h2>
+                <span className="font-body text-body-md text-muted tabular-nums">
+                  {staffList.length} active
+                </span>
+              </div>
+
+              <form
+                onSubmit={handleAddStaff}
+                className="p-md rounded-md bg-background border border-border flex flex-wrap items-end gap-sm"
+                noValidate
+              >
+                <label className="flex flex-col gap-1 flex-1 min-w-[220px]" htmlFor="new-staff-email">
+                  <span className="font-label text-body-md text-muted">Staff email</span>
+                  <input
+                    id="new-staff-email"
+                    name="staff_email"
+                    type="email"
+                    placeholder="e.g. priya.staff@bank.com"
+                    value={staffEmail}
+                    onChange={(e) => setStaffEmail(e.target.value)}
+                    disabled={addingStaff}
+                    className="h-[40px] px-sm rounded-md bg-surface border border-border text-body-md text-on-surface placeholder:text-muted focus:border-primary focus:outline-none"
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1 min-w-[140px]" htmlFor="new-staff-role">
+                  <span className="font-label text-body-md text-muted">Role</span>
+                  <select
+                    id="new-staff-role"
+                    name="staff_role"
+                    value={staffRole}
+                    onChange={(e) => setStaffRole(e.target.value)}
+                    disabled={addingStaff}
+                    className="h-[40px] px-sm rounded-md bg-surface border border-border text-body-md text-on-surface focus:border-primary focus:outline-none"
+                  >
+                    <option value="staff">Staff</option>
+                    <option value="manager">Manager</option>
+                  </select>
+                </label>
+
+                <button
+                  type="submit"
+                  disabled={addingStaff || !selectedOrgId}
+                  className="inline-flex items-center gap-xs h-[40px] px-md rounded-md bg-primary text-on-primary font-label text-label-md hover:opacity-95 disabled:opacity-60"
+                >
+                  <UserPlus className="w-4 h-4" aria-hidden="true" />
+                  <span>{addingStaff ? 'Adding...' : 'Add staff'}</span>
+                </button>
+              </form>
+
+              {staffList.length === 0 ? (
+                <p className="font-body text-body-md text-muted">No staff members configured.</p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-border text-muted">
+                        <th className="py-sm pr-md font-label text-label-md">Email</th>
+                        <th className="py-sm px-md font-label text-label-md">Role</th>
+                        <th className="py-sm px-md font-label text-label-md">Added</th>
+                        <th className="py-sm pl-md font-label text-label-md text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border">
+                      {staffList.map((member) => {
+                        const isLastManager =
+                          member.role === 'manager' && activeManagerCount <= 1;
+                        const isConfirming = confirmRemoveEmail === member.email;
+
+                        return (
+                          <tr key={member.email}>
+                            <td className="py-md pr-md font-label text-label-md text-on-surface break-all">
+                              {member.email}
+                            </td>
+                            <td className="py-md px-md">
+                              <StatusBadge
+                                status={member.role}
+                                tone={member.role === 'manager' ? 'primary' : undefined}
+                                label={member.role === 'manager' ? 'Manager' : 'Staff'}
+                              />
+                            </td>
+                            <td className="py-md px-md font-body text-body-md text-muted tabular-nums">
+                              {member.added_at
+                                ? new Date(member.added_at).toLocaleDateString()
+                                : '—'}
+                            </td>
+                            <td className="py-md pl-md text-right">
+                              {isConfirming ? (
+                                <div className="inline-flex flex-wrap items-center justify-end gap-xs">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleConfirmRemoveStaff(member.email)}
+                                    disabled={removingEmail === member.email}
+                                    className="px-sm py-1 rounded-sm bg-danger text-on-primary font-label text-body-md disabled:opacity-60"
+                                  >
+                                    {removingEmail === member.email ? 'Removing...' : 'Confirm'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmRemoveEmail('')}
+                                    className="px-sm py-1 rounded-sm border border-border bg-background text-on-surface font-label text-body-md"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={isLastManager}
+                                  title={
+                                    isLastManager
+                                      ? 'Cannot remove the last remaining manager'
+                                      : `Remove ${member.email}`
+                                  }
+                                  onClick={() => setConfirmRemoveEmail(member.email)}
+                                  className="inline-flex items-center gap-1 px-sm py-1 rounded-sm border border-danger/40 text-danger font-label text-body-md hover:bg-background disabled:opacity-40 disabled:border-border disabled:text-muted disabled:cursor-not-allowed"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                                  <span>{isLastManager ? 'Last manager' : 'Remove'}</span>
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

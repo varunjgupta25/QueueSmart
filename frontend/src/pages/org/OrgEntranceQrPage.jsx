@@ -197,6 +197,8 @@ export function OrgEntranceQrPage() {
 
             {orgs.length > 1 && (
               <select
+                id="kiosk-branch-select"
+                name="org_id"
                 aria-label="Branch"
                 value={selectedOrgId}
                 onChange={(e) => setSelectedOrgId(e.target.value)}

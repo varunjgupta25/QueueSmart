@@ -2,16 +2,23 @@ import { USE_MOCKS } from '../config';
 import authMocks from '../mocks/auth.json';
 import { handleUnauthorized, request } from './http';
 import {
+  mockAddOrgStaff,
   mockCallNext,
   mockCompleteToken,
+  mockCreateCounter,
+  mockDropCounter,
   mockGetCounters,
   mockGetMyToken,
+  mockGetOrgCheckInInfo,
   mockGetOrgQr,
+  mockGetOrgStaff,
   mockGetOrgStats,
   mockGetOrgs,
   mockGetServices,
   mockJoinQueue,
   mockLeaveQueue,
+  mockLookupBranchByQr,
+  mockRemoveOrgStaff,
   mockSkipToken,
 } from './mockQueueStore';
 import { getMockServiceTokens } from './mockQueueStore';
@@ -217,6 +224,95 @@ export async function getOrgQueue(orgId, service) {
   }
   const query = service ? `?service=${encodeURIComponent(service)}` : '';
   return request(`/api/orgs/${encodeURIComponent(orgId)}/queue${query}`);
+}
+
+export async function createCounter(orgId, { service, counter_id, label }) {
+  if (USE_MOCKS) {
+    assertMockSessionValid();
+    await delay(150);
+    return mockCreateCounter(orgId, { service, counter_id, label });
+  }
+  return request(`/api/orgs/${encodeURIComponent(orgId)}/counters`, {
+    method: 'POST',
+    body: JSON.stringify({
+      service,
+      ...(counter_id ? { counter_id } : {}),
+      ...(label ? { label } : {}),
+    }),
+  });
+}
+
+export async function dropCounter(orgId, counterId) {
+  if (USE_MOCKS) {
+    assertMockSessionValid();
+    await delay(150);
+    return mockDropCounter(orgId, counterId);
+  }
+  return request(
+    `/api/orgs/${encodeURIComponent(orgId)}/counters/${encodeURIComponent(counterId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export async function lookupBranchByQr({ qr_token, lat, lng }) {
+  if (USE_MOCKS) {
+    assertMockSessionValid();
+    await delay(150);
+    return mockLookupBranchByQr({ qr_token, lat, lng });
+  }
+  return request('/api/orgs/qr/lookup', {
+    method: 'POST',
+    cache: 'no-store',
+    body: JSON.stringify({
+      qr_token,
+      ...(typeof lat === 'number' ? { lat } : {}),
+      ...(typeof lng === 'number' ? { lng } : {}),
+    }),
+  });
+}
+
+export async function getOrgCheckInInfo(orgId) {
+  if (USE_MOCKS) {
+    assertMockSessionValid();
+    await delay(150);
+    return mockGetOrgCheckInInfo(orgId);
+  }
+  return request(`/api/orgs/${encodeURIComponent(orgId)}/check-in-info`, {
+    cache: 'no-store',
+  });
+}
+
+export async function getOrgStaff(orgId) {
+  if (USE_MOCKS) {
+    assertMockSessionValid();
+    await delay(150);
+    return mockGetOrgStaff(orgId);
+  }
+  return request(`/api/orgs/${encodeURIComponent(orgId)}/staff`);
+}
+
+export async function addOrgStaff(orgId, { email, role = 'staff' }) {
+  if (USE_MOCKS) {
+    assertMockSessionValid();
+    await delay(150);
+    return mockAddOrgStaff(orgId, { email, role });
+  }
+  return request(`/api/orgs/${encodeURIComponent(orgId)}/staff`, {
+    method: 'POST',
+    body: JSON.stringify({ email, role }),
+  });
+}
+
+export async function removeOrgStaff(orgId, emailOrId) {
+  if (USE_MOCKS) {
+    assertMockSessionValid();
+    await delay(150);
+    return mockRemoveOrgStaff(orgId, emailOrId);
+  }
+  return request(
+    `/api/orgs/${encodeURIComponent(orgId)}/staff/${encodeURIComponent(emailOrId)}`,
+    { method: 'DELETE' }
+  );
 }
 
 setRealtimeResyncHandler(async (orgId) => {

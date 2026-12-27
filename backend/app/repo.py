@@ -49,6 +49,7 @@ class QueueRepository(Protocol):
     def get_user(self, email: str) -> dict[str, Any] | None: ...
     def get_or_create_user(self, email: str, default_role: str = "user") -> dict[str, Any]: ...
     def upsert_user(self, user: dict[str, Any]) -> dict[str, Any]: ...
+    def list_staff_users(self) -> list[dict[str, Any]]: ...
 
     def get_otp(self, email: str) -> dict[str, Any] | None: ...
     def save_otp(self, email: str, record: dict[str, Any]) -> None: ...
@@ -58,10 +59,35 @@ class QueueRepository(Protocol):
     def get_org(self, org_id: str) -> dict[str, Any] | None: ...
     def upsert_org(self, org: dict[str, Any]) -> dict[str, Any]: ...
 
+    def list_org_staff(
+        self, org_id: str, include_inactive: bool = False
+    ) -> list[dict[str, Any]]: ...
+    def upsert_org_staff_member(
+        self, org_id: str, member: dict[str, Any]
+    ) -> dict[str, Any]: ...
+    def get_staff_membership_state(self, email: str) -> dict[str, bool]: ...
+    def add_org_staff_atomic(
+        self, org_id: str, email: str, role: str, now: datetime
+    ) -> dict[str, Any]: ...
+    def deactivate_org_staff_atomic(
+        self, org_id: str, email_or_id: str, now: datetime
+    ) -> dict[str, Any]: ...
+
     def get_counter(self, counter_id: str) -> dict[str, Any] | None: ...
     def list_counters_for_org(self, org_id: str) -> list[dict[str, Any]]: ...
     def list_busy_counters(self) -> list[dict[str, Any]]: ...
     def upsert_counter(self, counter: dict[str, Any]) -> dict[str, Any]: ...
+    def create_counter_atomic(
+        self,
+        org_id: str,
+        counter_id: str,
+        service: str,
+        label: str | None,
+        now: datetime,
+    ) -> dict[str, Any]: ...
+    def deactivate_counter_atomic(
+        self, org_id: str, counter_id: str, now: datetime
+    ) -> dict[str, Any]: ...
     def heal_orphaned_counter_atomic(self, counter_id: str) -> bool: ...
 
     def list_tokens_for_org(self, org_id: str) -> list[dict[str, Any]]: ...
@@ -160,6 +186,147 @@ class FirestoreRepository:
         self._orgs.document(payload["id"]).set(payload, merge=True)
         return payload
 
+    def list_staff_users(self) -> list[dict[str, Any]]:
+        query = self._users.where(filter=FieldFilter("role", "==", "staff"))
+        return [snap.to_dict() for snap in query.stream()]
+
+    def _staff_col(self, org_id: str):
+        return self._orgs.document(org_id).collection("staff")
+
+    def list_org_staff(
+        self, org_id: str, include_inactive: bool = False
+    ) -> list[dict[str, Any]]:
+        docs = [
+            {"id": snap.id, **(snap.to_dict() or {})}
+            for snap in self._staff_col(org_id).stream()
+        ]
+        if include_inactive:
+            return docs
+        return [d for d in docs if d.get("active", True) is not False]
+
+    def upsert_org_staff_member(
+        self, org_id: str, member: dict[str, Any]
+    ) -> dict[str, Any]:
+        normalized = str(member["email"]).strip().lower()
+        doc_id = str(member.get("id") or normalized).strip().lower()
+        payload = {
+            "id": doc_id,
+            "email": normalized,
+            "org_id": org_id,
+            "role": member.get("role", "staff"),
+            "active": member.get("active", True) is not False,
+            "added_at": to_iso_utc(member.get("added_at") or utc_now()),
+        }
+        self._staff_col(org_id).document(doc_id).set(payload, merge=True)
+        return payload
+
+    def get_staff_membership_state(self, email: str) -> dict[str, bool]:
+        normalized = email.strip().lower()
+        has_active = False
+        has_inactive = False
+        for org_snap in self._orgs.stream():
+            staff_snap = self._staff_col(org_snap.id).document(normalized).get()
+            if not staff_snap.exists:
+                continue
+            data = staff_snap.to_dict() or {}
+            if data.get("active", True) is not False:
+                has_active = True
+            else:
+                has_inactive = True
+        return {"active": has_active, "inactive": has_inactive}
+
+    def add_org_staff_atomic(
+        self, org_id: str, email: str, role: str, now: datetime
+    ) -> dict[str, Any]:
+        normalized = email.strip().lower()
+        staff_ref = self._staff_col(org_id).document(normalized)
+        user_ref = self._users.document(normalized)
+        now_iso = to_iso_utc(now)
+        transaction = self._db.transaction()
+
+        @firestore.transactional
+        def _txn(txn: firestore.Transaction) -> dict[str, Any]:
+            snap = next(iter(txn.get(staff_ref)), None)
+            if snap is not None and snap.exists:
+                existing = snap.to_dict() or {}
+                if existing.get("active", True) is not False:
+                    raise ApiError(
+                        409,
+                        "STAFF_EXISTS",
+                        f"'{normalized}' is already an active staff member.",
+                    )
+
+            user_snap = next(iter(txn.get(user_ref)), None)
+            doc = {
+                "id": normalized,
+                "email": normalized,
+                "org_id": org_id,
+                "role": role,
+                "active": True,
+                "added_at": now_iso,
+            }
+            txn.set(staff_ref, doc)
+            if user_snap is not None and user_snap.exists:
+                txn.set(user_ref, {"role": "staff"}, merge=True)
+            else:
+                txn.set(
+                    user_ref,
+                    {
+                        "email": normalized,
+                        "role": "staff",
+                        "strikes": 0,
+                        "created_at": now_iso,
+                    },
+                )
+            return doc
+
+        return _txn(transaction)
+
+    def deactivate_org_staff_atomic(
+        self, org_id: str, email_or_id: str, now: datetime
+    ) -> dict[str, Any]:
+        key = email_or_id.strip().lower()
+        staff_docs = self.list_org_staff(org_id, include_inactive=False)
+        target = next(
+            (
+                d
+                for d in staff_docs
+                if str(d.get("email") or "").strip().lower() == key
+                or str(d.get("id") or "").strip().lower() == key
+            ),
+            None,
+        )
+        if target is None:
+            raise ApiError(
+                404,
+                "STAFF_NOT_FOUND",
+                f"Active staff member '{key}' not found.",
+            )
+
+        if target.get("role") == "manager":
+            active_managers = [d for d in staff_docs if d.get("role") == "manager"]
+            if len(active_managers) <= 1:
+                raise ApiError(
+                    409,
+                    "LAST_MANAGER",
+                    "Cannot remove the last remaining manager.",
+                )
+
+        doc_id = str(target.get("id") or target["email"]).strip().lower()
+        target_email = str(target["email"]).strip().lower()
+        staff_ref = self._staff_col(org_id).document(doc_id)
+        now_iso = to_iso_utc(now)
+        staff_ref.set({"active": False, "removed_at": now_iso}, merge=True)
+
+        membership = self.get_staff_membership_state(target_email)
+        if not membership["active"]:
+            user_ref = self._users.document(target_email)
+            user_snap = user_ref.get()
+            if user_snap.exists:
+                user_ref.set({"role": "user"}, merge=True)
+
+        return {**target, "active": False, "removed_at": now_iso}
+
     def get_counter(self, counter_id: str) -> dict[str, Any] | None:
         snap = self._counters.document(counter_id).get()
         if not snap.exists:
@@ -178,6 +345,99 @@ class FirestoreRepository:
         payload = dict(counter)
         self._counters.document(payload["id"]).set(payload, merge=True)
         return payload
+
+    def create_counter_atomic(
+        self,
+        org_id: str,
+        counter_id: str,
+        service: str,
+        label: str | None,
+        now: datetime,
+    ) -> dict[str, Any]:
+        counter_ref = self._counters.document(counter_id)
+        now_iso = to_iso_utc(now)
+        transaction = self._db.transaction()
+
+        @firestore.transactional
+        def _txn(txn: firestore.Transaction) -> dict[str, Any]:
+            snap = next(iter(txn.get(counter_ref)), None)
+            if snap is not None and snap.exists:
+                raise ApiError(
+                    409,
+                    "COUNTER_EXISTS",
+                    f"Counter '{counter_id}' already exists.",
+                )
+            doc: dict[str, Any] = {
+                "id": counter_id,
+                "org_id": org_id,
+                "service": service,
+                "status": "idle",
+                "active": True,
+                "current_token_id": None,
+                "created_at": now_iso,
+            }
+            if label:
+                doc["label"] = label
+            txn.set(counter_ref, doc)
+            return doc
+
+        return _txn(transaction)
+
+    def deactivate_counter_atomic(
+        self, org_id: str, counter_id: str, now: datetime
+    ) -> dict[str, Any]:
+        counter_ref = self._counters.document(counter_id)
+        now_iso = to_iso_utc(now)
+        transaction = self._db.transaction()
+
+        @firestore.transactional
+        def _txn(txn: firestore.Transaction) -> dict[str, Any]:
+            snap = next(iter(txn.get(counter_ref)), None)
+            if snap is None or not snap.exists:
+                raise ApiError(
+                    404,
+                    "COUNTER_NOT_FOUND",
+                    f"Counter '{counter_id}' not found.",
+                )
+            counter = snap.to_dict() or {}
+            if counter.get("org_id") != org_id:
+                raise ApiError(
+                    404,
+                    "COUNTER_NOT_FOUND",
+                    f"Counter '{counter_id}' not found in '{org_id}'.",
+                )
+
+            token_doc_id = counter.get("current_token_id")
+            if counter.get("status") == "busy" or token_doc_id is not None:
+                token_active = True
+                if token_doc_id:
+                    token_snap = next(
+                        iter(txn.get(self._tokens.document(str(token_doc_id)))), None
+                    )
+                    if token_snap is not None and token_snap.exists:
+                        token_status = (token_snap.to_dict() or {}).get("status")
+                        token_active = token_status in ACTIVE_TOKEN_STATUSES
+                    else:
+                        token_active = False
+                if token_active:
+                    raise ApiError(
+                        409,
+                        "COUNTER_BUSY",
+                        f"Counter '{counter_id}' is currently serving a token.",
+                    )
+
+            updated = {
+                **counter,
+                "id": counter_id,
+                "status": "closed",
+                "active": False,
+                "current_token_id": None,
+                "closed_at": now_iso,
+            }
+            txn.set(counter_ref, updated, merge=True)
+            return updated
+
+        return _txn(transaction)
 
     def heal_orphaned_counter_atomic(self, counter_id: str) -> bool:
         counter_ref = self._counters.document(counter_id)
@@ -534,6 +794,7 @@ class FakeRepository:
         self.users: dict[str, dict[str, Any]] = {}
         self.otps: dict[str, dict[str, Any]] = {}
         self.orgs: dict[str, dict[str, Any]] = {}
+        self.org_staff: dict[str, dict[str, dict[str, Any]]] = {}
         self.counters: dict[str, dict[str, Any]] = {}
         self.tokens: dict[str, dict[str, Any]] = {}
         self.token_sequences: dict[str, dict[str, int]] = {}
@@ -604,6 +865,139 @@ class FakeRepository:
             self.orgs[org["id"]] = merged
             return deepcopy(merged)
 
+    def list_staff_users(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                deepcopy(u) for u in self.users.values() if u.get("role") == "staff"
+            ]
+
+    def list_org_staff(
+        self, org_id: str, include_inactive: bool = False
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            staff_map = self.org_staff.get(org_id, {})
+            docs = [deepcopy(d) for d in staff_map.values()]
+            if include_inactive:
+                return docs
+            return [d for d in docs if d.get("active", True) is not False]
+
+    def upsert_org_staff_member(
+        self, org_id: str, member: dict[str, Any]
+    ) -> dict[str, Any]:
+        normalized = str(member["email"]).strip().lower()
+        doc_id = str(member.get("id") or normalized).strip().lower()
+        with self._lock:
+            staff_map = self.org_staff.setdefault(org_id, {})
+            existing = staff_map.get(doc_id, {})
+            merged = {
+                **existing,
+                "id": doc_id,
+                "email": normalized,
+                "org_id": org_id,
+                "role": member.get("role", existing.get("role", "staff")),
+                "active": member.get("active", True) is not False,
+                "added_at": to_iso_utc(
+                    member.get("added_at") or existing.get("added_at") or utc_now()
+                ),
+            }
+            staff_map[doc_id] = merged
+            return deepcopy(merged)
+
+    def get_staff_membership_state(self, email: str) -> dict[str, bool]:
+        normalized = email.strip().lower()
+        with self._lock:
+            has_active = False
+            has_inactive = False
+            for staff_map in self.org_staff.values():
+                rec = staff_map.get(normalized)
+                if rec is None:
+                    continue
+                if rec.get("active", True) is not False:
+                    has_active = True
+                else:
+                    has_inactive = True
+            return {"active": has_active, "inactive": has_inactive}
+
+    def add_org_staff_atomic(
+        self, org_id: str, email: str, role: str, now: datetime
+    ) -> dict[str, Any]:
+        normalized = email.strip().lower()
+        now_iso = to_iso_utc(now)
+        with self._lock:
+            staff_map = self.org_staff.setdefault(org_id, {})
+            existing = staff_map.get(normalized)
+            if existing is not None and existing.get("active", True) is not False:
+                raise ApiError(
+                    409,
+                    "STAFF_EXISTS",
+                    f"'{normalized}' is already an active staff member.",
+                )
+            doc = {
+                "id": normalized,
+                "email": normalized,
+                "org_id": org_id,
+                "role": role,
+                "active": True,
+                "added_at": now_iso,
+            }
+            staff_map[normalized] = doc
+            existing_user = self.users.get(normalized)
+            if existing_user is not None:
+                existing_user["role"] = "staff"
+            else:
+                self.users[normalized] = {
+                    "email": normalized,
+                    "role": "staff",
+                    "strikes": 0,
+                    "created_at": now_iso,
+                }
+            return deepcopy(doc)
+
+    def deactivate_org_staff_atomic(
+        self, org_id: str, email_or_id: str, now: datetime
+    ) -> dict[str, Any]:
+        key = email_or_id.strip().lower()
+        now_iso = to_iso_utc(now)
+        with self._lock:
+            staff_map = self.org_staff.get(org_id, {})
+            active_docs = [
+                d for d in staff_map.values() if d.get("active", True) is not False
+            ]
+            target = next(
+                (
+                    d
+                    for d in active_docs
+                    if str(d.get("email") or "").strip().lower() == key
+                    or str(d.get("id") or "").strip().lower() == key
+                ),
+                None,
+            )
+            if target is None:
+                raise ApiError(
+                    404,
+                    "STAFF_NOT_FOUND",
+                    f"Active staff member '{key}' not found.",
+                )
+            if target.get("role") == "manager":
+                active_managers = [d for d in active_docs if d.get("role") == "manager"]
+                if len(active_managers) <= 1:
+                    raise ApiError(
+                        409,
+                        "LAST_MANAGER",
+                        "Cannot remove the last remaining manager.",
+                    )
+            target["active"] = False
+            target["removed_at"] = now_iso
+            target_email = str(target["email"]).strip().lower()
+
+            still_active = any(
+                (m.get(target_email) or {}).get("active", False)
+                for m in self.org_staff.values()
+            )
+            if not still_active and target_email in self.users:
+                self.users[target_email]["role"] = "user"
+            return deepcopy(target)
+
     def get_counter(self, counter_id: str) -> dict[str, Any] | None:
         with self._lock:
             counter = self.counters.get(counter_id)
@@ -627,6 +1021,69 @@ class FakeRepository:
             merged = {**existing, **deepcopy(counter)}
             self.counters[counter["id"]] = merged
             return deepcopy(merged)
+
+    def create_counter_atomic(
+        self,
+        org_id: str,
+        counter_id: str,
+        service: str,
+        label: str | None,
+        now: datetime,
+    ) -> dict[str, Any]:
+        now_iso = to_iso_utc(now)
+        with self._lock:
+            if counter_id in self.counters:
+                raise ApiError(
+                    409,
+                    "COUNTER_EXISTS",
+                    f"Counter '{counter_id}' already exists.",
+                )
+            doc: dict[str, Any] = {
+                "id": counter_id,
+                "org_id": org_id,
+                "service": service,
+                "status": "idle",
+                "active": True,
+                "current_token_id": None,
+                "created_at": now_iso,
+            }
+            if label:
+                doc["label"] = label
+            self.counters[counter_id] = doc
+            return deepcopy(doc)
+
+    def deactivate_counter_atomic(
+        self, org_id: str, counter_id: str, now: datetime
+    ) -> dict[str, Any]:
+        now_iso = to_iso_utc(now)
+        with self._lock:
+            counter = self.counters.get(counter_id)
+            if counter is None or counter.get("org_id") != org_id:
+                raise ApiError(
+                    404,
+                    "COUNTER_NOT_FOUND",
+                    f"Counter '{counter_id}' not found.",
+                )
+            token_doc_id = counter.get("current_token_id")
+            if counter.get("status") == "busy" or token_doc_id is not None:
+                token_active = True
+                if token_doc_id:
+                    token = self.tokens.get(str(token_doc_id))
+                    token_active = (
+                        token is not None
+                        and token.get("status") in ACTIVE_TOKEN_STATUSES
+                    )
+                if token_active:
+                    raise ApiError(
+                        409,
+                        "COUNTER_BUSY",
+                        f"Counter '{counter_id}' is currently serving a token.",
+                    )
+            counter["status"] = "closed"
+            counter["active"] = False
+            counter["current_token_id"] = None
+            counter["closed_at"] = now_iso
+            return deepcopy(counter)
 
     def heal_orphaned_counter_atomic(self, counter_id: str) -> bool:
         with self._lock:

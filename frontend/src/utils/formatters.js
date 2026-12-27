@@ -29,6 +29,18 @@ export function getServiceCountersLabel(service) {
   return SERVICE_METADATA[service]?.countersLabel || '';
 }
 
+export function formatCounterLabel(counter) {
+  if (!counter) return 'Counter';
+  if (typeof counter === 'string' || typeof counter === 'number') {
+    return `Counter ${counter}`;
+  }
+  const id = counter.counter_id ?? counter.id ?? '';
+  if (counter.label) {
+    return `${counter.label} (${id})`;
+  }
+  return `Counter ${id}`;
+}
+
 export function formatTokenNumber(tokenOrNumber) {
   const num = typeof tokenOrNumber === 'object' ? tokenOrNumber?.number : tokenOrNumber;
   if (typeof num !== 'number' || Number.isNaN(num)) return 'T-000';

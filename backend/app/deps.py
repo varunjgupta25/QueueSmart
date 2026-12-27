@@ -7,6 +7,7 @@ from app.errors import ApiError
 from app.firebase import get_firestore_client
 from app.repo import FirestoreRepository, QueueRepository
 from app.security import decode_access_token
+from app.services.staff_auth import resolve_effective_role
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -31,15 +32,21 @@ def get_current_user(
     payload = decode_access_token(credentials.credentials)
     email = payload["email"]
     stored = repo.get_user(email)
+    effective_role = resolve_effective_role(
+        repo,
+        email,
+        stored_user=stored,
+        jwt_role=str(payload["role"]),
+    )
     if stored is not None:
         return {
             "email": stored["email"],
-            "role": stored.get("role", payload["role"]),
+            "role": effective_role,
             "strikes": int(stored.get("strikes", 0)),
         }
     return {
         "email": email,
-        "role": payload["role"],
+        "role": effective_role,
         "strikes": 0,
     }
 

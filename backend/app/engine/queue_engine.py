@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from datetime import datetime, timezone
 import math
+import re
 from typing import Any
 
 from app.config import (
@@ -13,10 +14,17 @@ from app.errors import ApiError
 from app.events import notify
 from app.repo import ACTIVE_TOKEN_STATUSES, QueueRepository, parse_iso_utc, to_iso_utc, utc_now
 from app.security import create_qr_token, verify_qr_token
+from app.services.staff_auth import get_env_staff_emails
 from app.services.wait_time import compute_avg_service_seconds, estimate_wait
 
 _MAX_CALL_NEXT_RETRIES = 10
 _EARTH_RADIUS_METERS = 6_371_000.0
+_SERVICE_LABELS = {
+    "cash": "Cash Deposit & Withdrawal",
+    "loan": "Loan Enquiry",
+    "kyc": "KYC Verification",
+    "account": "Account Opening",
+}
 
 
 def _validate_coordinates(lat: float, lng: float) -> None:
@@ -73,11 +81,15 @@ def _normalize_counter_status(counter: dict[str, Any]) -> str:
     return "idle"
 
 
+def _is_counter_active(counter: dict[str, Any]) -> bool:
+    return counter.get("active", True) is not False and _normalize_counter_status(counter) != "closed"
+
+
 def _active_counter_count(counters: list[dict[str, Any]], service: str) -> int:
     count = sum(
         1
         for c in counters
-        if c.get("service") == service and _normalize_counter_status(c) != "closed"
+        if c.get("service") == service and _is_counter_active(c)
     )
     return max(1, count)
 
@@ -248,8 +260,9 @@ def get_org_services(
     expire_overdue_calls(repo, lambda: current_time)
 
     counters = repo.list_counters_for_org(org_id)
+    active_counters_list = [c for c in counters if _is_counter_active(c)]
     services: list[str] = []
-    for counter in counters:
+    for counter in active_counters_list:
         service_name = counter.get("service")
         if service_name and service_name not in services:
             services.append(service_name)
@@ -277,21 +290,341 @@ def get_org_services(
 def get_org_counters(
     repo: QueueRepository,
     org_id: str,
+    include_closed: bool = False,
 ) -> list[dict[str, Any]]:
-    """Return counters for an org in contract shape: [{id, service, status}]."""
+    """Return active counters for an org in contract shape: [{id, service, status, label?}]."""
     org = repo.get_org(org_id)
     if org is None:
         raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
 
     counters = repo.list_counters_for_org(org_id)
-    return [
-        {
+    filtered = counters if include_closed else [c for c in counters if _is_counter_active(c)]
+    result: list[dict[str, Any]] = []
+    for counter in sorted(filtered, key=lambda item: str(item.get("id", ""))):
+        item: dict[str, Any] = {
             "id": str(counter.get("id") or ""),
             "service": str(counter.get("service") or ""),
             "status": _normalize_counter_status(counter),
         }
-        for counter in sorted(counters, key=lambda item: str(item.get("id", "")))
-    ]
+        if counter.get("label"):
+            item["label"] = str(counter["label"])
+        result.append(item)
+    return result
+
+
+def _slugify(value: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", "-", value.strip().lower()).strip("-")
+    return cleaned or "item"
+
+
+def create_counter(
+    repo: QueueRepository,
+    org_id: str,
+    service: str,
+    counter_id: str | None = None,
+    label: str | None = None,
+    now: Callable[[], datetime] = utc_now,
+) -> dict[str, Any]:
+    """Create a new active counter for `org_id` + `service` and broadcast queue state."""
+    org = repo.get_org(org_id)
+    if org is None:
+        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+
+    cleaned_service = _slugify(service) if service else ""
+    if not cleaned_service or not service.strip():
+        raise ApiError(400, "INVALID_SERVICE", "Service must be non-empty.")
+
+    cleaned_label = label.strip() if isinstance(label, str) and label.strip() else None
+    existing = repo.list_counters_for_org(org_id)
+
+    if counter_id and counter_id.strip():
+        resolved_id = _slugify(counter_id)
+    else:
+        org_slug = _slugify(org_id.removeprefix("org-"))
+        prefix = f"counter-{org_slug}-{cleaned_service}-"
+        existing_ids = {str(c.get("id") or "") for c in existing}
+        seq = 1
+        while f"{prefix}{seq}" in existing_ids:
+            seq += 1
+        resolved_id = f"{prefix}{seq}"
+
+    current_time = now()
+    created = repo.create_counter_atomic(
+        org_id=org_id,
+        counter_id=resolved_id,
+        service=cleaned_service,
+        label=cleaned_label,
+        now=current_time,
+    )
+    _broadcast_service_state(repo, org_id, cleaned_service, current_time)
+    result: dict[str, Any] = {
+        "id": str(created["id"]),
+        "service": str(created["service"]),
+        "status": _normalize_counter_status(created),
+    }
+    if created.get("label"):
+        result["label"] = str(created["label"])
+    return result
+
+
+def drop_counter(
+    repo: QueueRepository,
+    org_id: str,
+    counter_id: str,
+    now: Callable[[], datetime] = utc_now,
+) -> dict[str, Any]:
+    """Soft-drop (close/deactivate) an idle counter and recalculate live ETAs."""
+    org = repo.get_org(org_id)
+    if org is None:
+        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+
+    current_time = now()
+    dropped = repo.deactivate_counter_atomic(org_id, counter_id, current_time)
+    _broadcast_service_state(repo, org_id, str(dropped["service"]), current_time)
+    return {"ok": True}
+
+
+def _bootstrap_org_staff(
+    repo: QueueRepository,
+    org_id: str,
+    caller_email: str | None,
+    current_time: datetime,
+) -> list[dict[str, Any]]:
+    """Seed org staff once from env allowlist, caller, and staff users without reviving removed rows."""
+    existing = repo.list_org_staff(org_id, include_inactive=True)
+    recorded_emails = {
+        str(item.get("email") or "").strip().lower() for item in existing if item.get("email")
+    }
+    has_active_manager = any(
+        item.get("active", True) is not False and item.get("role") == "manager"
+        for item in existing
+    )
+
+    candidates: list[tuple[str, str]] = []
+    for env_email in sorted(get_env_staff_emails()):
+        candidates.append((env_email, "manager"))
+
+    if caller_email:
+        clean_caller = caller_email.strip().lower()
+        if clean_caller and clean_caller not in {c[0] for c in candidates}:
+            candidates.append((clean_caller, "manager" if not has_active_manager else "staff"))
+
+    for staff_user in repo.list_staff_users():
+        u_email = str(staff_user.get("email") or "").strip().lower()
+        if u_email and u_email not in {c[0] for c in candidates}:
+            candidates.append((u_email, "manager" if not has_active_manager else "staff"))
+
+    added_any = False
+    for email, role in candidates:
+        if email in recorded_emails:
+            continue
+        assigned_role = role if role == "manager" or not has_active_manager else "staff"
+        if assigned_role == "manager":
+            has_active_manager = True
+        repo.upsert_org_staff_member(
+            org_id,
+            {
+                "id": email,
+                "email": email,
+                "org_id": org_id,
+                "role": assigned_role,
+                "active": True,
+                "added_at": to_iso_utc(current_time),
+            },
+        )
+        recorded_emails.add(email)
+        added_any = True
+
+    if added_any:
+        existing = repo.list_org_staff(org_id, include_inactive=True)
+    return existing
+
+
+def _format_staff_member(doc: dict[str, Any], org_id: str) -> dict[str, Any]:
+    email = str(doc.get("email") or doc.get("id") or "").strip().lower()
+    role = "manager" if doc.get("role") == "manager" else "staff"
+    return {
+        "id": str(doc.get("id") or email).strip().lower(),
+        "email": email,
+        "org_id": str(doc.get("org_id") or org_id),
+        "role": role,
+        "active": doc.get("active", True) is not False,
+        "added_at": to_iso_utc(doc.get("added_at") or utc_now()) or "",
+    }
+
+
+def list_org_staff(
+    repo: QueueRepository,
+    org_id: str,
+    caller_email: str | None = None,
+    now: Callable[[], datetime] = utc_now,
+) -> list[dict[str, Any]]:
+    """List active staff and manager emails for `org_id`."""
+    org = repo.get_org(org_id)
+    if org is None:
+        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+
+    current_time = now()
+    all_rows = _bootstrap_org_staff(repo, org_id, caller_email, current_time)
+    active_rows = [row for row in all_rows if row.get("active", True) is not False]
+    formatted = [_format_staff_member(row, org_id) for row in active_rows]
+    formatted.sort(key=lambda item: (0 if item["role"] == "manager" else 1, item["email"]))
+    return formatted
+
+
+def add_org_staff(
+    repo: QueueRepository,
+    org_id: str,
+    email: str,
+    role: str = "staff",
+    caller_email: str | None = None,
+    now: Callable[[], datetime] = utc_now,
+) -> dict[str, Any]:
+    """Add or reactivate a staff/manager email for `org_id`."""
+    org = repo.get_org(org_id)
+    if org is None:
+        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+
+    cleaned_email = email.strip().lower()
+    if not cleaned_email or any(ch in cleaned_email for ch in ("\r", "\n", "\x00")):
+        raise ApiError(400, "INVALID_EMAIL", "Please provide a valid email address.")
+
+    clean_role = "manager" if role == "manager" else "staff"
+    current_time = now()
+    _bootstrap_org_staff(repo, org_id, caller_email, current_time)
+    created = repo.add_org_staff_atomic(org_id, cleaned_email, clean_role, current_time)
+    return _format_staff_member(created, org_id)
+
+
+def remove_org_staff(
+    repo: QueueRepository,
+    org_id: str,
+    email_or_id: str,
+    caller_email: str | None = None,
+    now: Callable[[], datetime] = utc_now,
+) -> dict[str, Any]:
+    """Deactivate a staff member unless they are the last remaining manager."""
+    org = repo.get_org(org_id)
+    if org is None:
+        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+
+    current_time = now()
+    _bootstrap_org_staff(repo, org_id, caller_email, current_time)
+    repo.deactivate_org_staff_atomic(org_id, email_or_id, current_time)
+    return {"ok": True}
+
+
+def get_org_check_in_info(
+    repo: QueueRepository,
+    org_id: str,
+    now: Callable[[], datetime] = utc_now,
+) -> dict[str, Any]:
+    """Return branch metadata + active services with counter list, waiting count, and ETA."""
+    org = repo.get_org(org_id)
+    if org is None:
+        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+
+    current_time = now()
+    expire_overdue_calls(repo, lambda: current_time)
+
+    counters = [c for c in repo.list_counters_for_org(org_id) if _is_counter_active(c)]
+    counters_by_service: dict[str, list[dict[str, Any]]] = {}
+    for counter in sorted(counters, key=lambda item: str(item.get("id", ""))):
+        svc = str(counter.get("service") or "")
+        if not svc:
+            continue
+        c_item: dict[str, Any] = {
+            "id": str(counter.get("id") or ""),
+            "status": _normalize_counter_status(counter),
+        }
+        if counter.get("label"):
+            c_item["label"] = str(counter["label"])
+        counters_by_service.setdefault(svc, []).append(c_item)
+
+    services: list[dict[str, Any]] = []
+    for svc, svc_counters in counters_by_service.items():
+        active_tokens = repo.list_today_active_tokens(org_id, svc, current_time)
+        waiting = sum(1 for tok in active_tokens if tok.get("status") == "waiting")
+        people_ahead = len(active_tokens)
+        stats = repo.get_service_stats(org_id, svc)
+        recent = list((stats or {}).get("recent_durations") or [])
+        wait_info = estimate_wait(
+            ahead_count=people_ahead,
+            durations=recent,
+            active_counters=max(1, len(svc_counters)),
+        )
+        services.append(
+            {
+                "service": svc,
+                "label": _SERVICE_LABELS.get(svc, svc.replace("-", " ").title()),
+                "waiting": waiting,
+                "counters": svc_counters,
+                "estimated_wait_seconds": wait_info["estimated_wait_seconds"],
+                "estimated_wait_minutes": wait_info["estimated_wait_minutes"],
+                "avg_service_seconds": wait_info["avg_service_seconds"],
+            }
+        )
+
+    return {
+        "org_id": str(org["id"]),
+        "name": str(org["name"]),
+        "type": str(org["type"]),
+        "lat": float(org["lat"]),
+        "lng": float(org["lng"]),
+        "radius_m": org["radius_m"],
+        "services": services,
+    }
+
+
+def lookup_branch_by_qr(
+    repo: QueueRepository,
+    qr_token: str,
+    lat: float | None = None,
+    lng: float | None = None,
+    now: Callable[[], datetime] = utc_now,
+) -> dict[str, Any]:
+    """Resolve an entrance QR token to its branch, validate geofence if given, and return services."""
+    current_time = now()
+    now_ts = int(current_time.timestamp())
+    matched_org: dict[str, Any] | None = None
+    expired_match = False
+
+    for org in repo.list_orgs():
+        try:
+            verify_qr_token(org_id=str(org["id"]), qr_token=qr_token, now_ts=now_ts)
+            matched_org = org
+            break
+        except ApiError as exc:
+            if exc.code == "EXPIRED_QR":
+                expired_match = True
+
+    if matched_org is None:
+        if expired_match:
+            raise ApiError(
+                403,
+                "EXPIRED_QR",
+                "Entrance QR code has expired. Please scan again.",
+            )
+        raise ApiError(403, "INVALID_QR", "Invalid entrance QR code.")
+
+    if lat is not None and lng is not None:
+        _validate_coordinates(lat, lng)
+        distance_m = _haversine_meters(
+            lat, lng, float(matched_org["lat"]), float(matched_org["lng"])
+        )
+        if distance_m > float(matched_org["radius_m"]):
+            raise ApiError(
+                403,
+                "OUT_OF_RANGE",
+                f"You must be within {matched_org['radius_m']}m of the branch (currently {distance_m:.0f}m away).",
+            )
+
+    info = get_org_check_in_info(repo, str(matched_org["id"]), now=lambda: current_time)
+    info["verified_qr_token"] = create_qr_token(
+        org_id=str(matched_org["id"]),
+        expires_at_ts=now_ts + 300,
+    )
+    return info
 
 
 def get_org_queue(
@@ -419,10 +752,15 @@ def get_org_stats(
             if svc:
                 waiting_by_service[svc] = waiting_by_service.get(svc, 0) + 1
 
+    active_counters_list = [c for c in counters if _is_counter_active(c)]
+
     service_names: list[str] = []
-    for counter in sorted(counters, key=lambda item: str(item.get("id", ""))):
+    for counter in sorted(active_counters_list, key=lambda item: str(item.get("id", ""))):
         svc = str(counter.get("service") or "")
         if svc and svc not in service_names:
+            service_names.append(svc)
+    for svc in sorted(waiting_by_service.keys()):
+        if waiting_by_service[svc] > 0 and svc not in service_names:
             service_names.append(svc)
 
     service_metrics: dict[str, dict[str, int]] = {}
@@ -431,9 +769,7 @@ def get_org_stats(
         svc_stats = repo.get_service_stats(org_id, svc)
         recent = list((svc_stats or {}).get("recent_durations") or [])
         active_cnt = sum(
-            1
-            for c in counters
-            if c.get("service") == svc and _normalize_counter_status(c) != "closed"
+            1 for c in active_counters_list if c.get("service") == svc
         )
         waiting_cnt = waiting_by_service.get(svc, 0)
         wait_info = estimate_wait(
@@ -454,7 +790,7 @@ def get_org_stats(
         )
 
     per_counter: list[dict[str, Any]] = []
-    for counter in sorted(counters, key=lambda item: str(item.get("id", ""))):
+    for counter in sorted(active_counters_list, key=lambda item: str(item.get("id", ""))):
         counter_id = str(counter.get("id") or "")
         service = str(counter.get("service") or "")
         counter_done = [
@@ -473,18 +809,19 @@ def get_org_stats(
         else:
             avg_service_seconds = svc_wait["avg_service_seconds"]
 
-        per_counter.append(
-            {
-                "counter_id": counter_id,
-                "service": service,
-                "status": _normalize_counter_status(counter),
-                "waiting": waiting_by_service.get(service, 0),
-                "served_today": len(counter_done),
-                "avg_service_seconds": avg_service_seconds,
-                "estimated_wait_seconds": svc_wait["estimated_wait_seconds"],
-                "estimated_wait_minutes": svc_wait["estimated_wait_minutes"],
-            }
-        )
+        row: dict[str, Any] = {
+            "counter_id": counter_id,
+            "service": service,
+            "status": _normalize_counter_status(counter),
+            "waiting": waiting_by_service.get(service, 0),
+            "served_today": len(counter_done),
+            "avg_service_seconds": avg_service_seconds,
+            "estimated_wait_seconds": svc_wait["estimated_wait_seconds"],
+            "estimated_wait_minutes": svc_wait["estimated_wait_minutes"],
+        }
+        if counter.get("label"):
+            row["label"] = str(counter["label"])
+        per_counter.append(row)
 
     total_waiting = sum(item["waiting"] for item in per_service)
     if total_waiting > 0:
@@ -536,7 +873,9 @@ def join_queue(
         raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
 
     counters = repo.list_counters_for_org(org_id)
-    offered_services = {c.get("service") for c in counters if c.get("service")}
+    offered_services = {
+        c.get("service") for c in counters if c.get("service") and _is_counter_active(c)
+    }
     if service not in offered_services:
         raise ApiError(
             404,

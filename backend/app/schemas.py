@@ -51,6 +51,60 @@ class CounterResponse(BaseModel):
     id: str
     service: str
     status: Literal["idle", "busy", "closed"]
+    label: str | None = None
+
+
+class CreateCounterRequest(BaseModel):
+    service: str = Field(..., min_length=1)
+    counter_id: str | None = None
+    label: str | None = None
+
+
+class StaffMemberResponse(BaseModel):
+    id: str
+    email: str
+    org_id: str
+    role: Literal["staff", "manager"] = "staff"
+    active: bool = True
+    added_at: str
+
+
+class AddStaffRequest(BaseModel):
+    email: EmailStr
+    role: Literal["staff", "manager"] = "staff"
+
+
+class QrLookupRequest(BaseModel):
+    qr_token: str = Field(..., min_length=1)
+    lat: float | None = None
+    lng: float | None = None
+
+
+class BranchCounterSummary(BaseModel):
+    id: str
+    label: str | None = None
+    status: Literal["idle", "busy", "closed"]
+
+
+class BranchServiceDetail(BaseModel):
+    service: str
+    label: str
+    waiting: int
+    counters: list[BranchCounterSummary]
+    estimated_wait_seconds: int
+    estimated_wait_minutes: int
+    avg_service_seconds: int
+
+
+class QrLookupResponse(BaseModel):
+    org_id: str
+    name: str
+    type: str
+    lat: float
+    lng: float
+    radius_m: int | float
+    verified_qr_token: str | None = None
+    services: list[BranchServiceDetail]
 
 
 class OrgQrResponse(BaseModel):
@@ -62,6 +116,7 @@ class CounterStatsResponse(BaseModel):
     counter_id: str
     service: str
     status: Literal["idle", "busy", "closed"]
+    label: str | None = None
     waiting: int
     served_today: int
     avg_service_seconds: int | float

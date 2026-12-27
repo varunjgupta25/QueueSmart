@@ -1,18 +1,25 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { ArrowLeft, Camera, MapPin, RefreshCw } from 'lucide-react';
-import { getMyToken, getOrgs, joinQueue } from '../../api';
+import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Building2, Camera, CheckCircle2, MapPin, QrCode, RefreshCw, RotateCcw } from 'lucide-react';
+import {
+  getMyToken,
+  getOrgCheckInInfo,
+  joinQueue,
+  lookupBranchByQr,
+  subscribeEvents,
+  subscribeQueue,
+} from '../../api';
 import { getErrorMessage } from '../../api/errorMessages';
 import { useAuth } from '../../auth/AuthContext';
 import { AlertBanner } from '../../components/AlertBanner';
 import { CheckInSteps } from '../../components/CheckInSteps';
+import { ConnectionBadge } from '../../components/ConnectionBadge';
 import { DistanceMeter } from '../../components/DistanceMeter';
 import { Navbar } from '../../components/Navbar';
 import { QrScanner } from '../../components/QrScanner';
-import { SimulateLocationPanel } from '../../components/SimulateLocationPanel';
+import { ServiceCard } from '../../components/ServiceCard';
 import { useLocation } from '../../hooks/useLocation';
 import { unlockAlertAudio } from '../../utils/alerts';
-import { getServiceLabel } from '../../utils/formatters';
 import { evaluateGeofence } from '../../utils/geo';
 
 export function UserCheckInPage() {
@@ -20,69 +27,74 @@ export function UserCheckInPage() {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
 
-  const orgIdParam = searchParams.get('org') || '';
-  const serviceParam = searchParams.get('service') || 'cash';
+  const preferredService = searchParams.get('service') || '';
 
-  const [org, setOrg] = useState(null);
-  const [loadingOrg, setLoadingOrg] = useState(true);
-  const [loadError, setLoadError] = useState('');
+  const [checkingExistingToken, setCheckingExistingToken] = useState(true);
 
   const [scannerOpen, setScannerOpen] = useState(false);
   const [manualCode, setManualCode] = useState('');
-  const [joining, setJoining] = useState(false);
-  const [joinError, setJoinError] = useState('');
-  const [joinErrorCode, setJoinErrorCode] = useState('');
+  const [lookingUp, setLookingUp] = useState(false);
 
-  // Dev-only location simulation override (unused in production builds)
-  const [simOverride, setSimOverride] = useState(null);
+  const [scannedBranch, setScannedBranch] = useState(null);
+  const [verifiedQrToken, setVerifiedQrToken] = useState('');
+  const [verifiedCoords, setVerifiedCoords] = useState(null);
+
+  const [joiningService, setJoiningService] = useState('');
+  const [refreshingBranch, setRefreshingBranch] = useState(false);
+  const [flowError, setFlowError] = useState('');
+  const [flowErrorCode, setFlowErrorCode] = useState('');
 
   const liveLocation = useLocation({ autoStart: true });
 
-  const effectiveStatus = simOverride ? 'granted' : liveLocation.status;
-  const effectiveCoords = simOverride ? simOverride.coords : liveLocation.coords;
-  const effectiveAccuracy = simOverride ? simOverride.accuracy : liveLocation.accuracy;
+  const effectiveStatus = liveLocation.status;
+  const effectiveCoords = liveLocation.coords;
+  const effectiveAccuracy = liveLocation.accuracy;
 
-  const loadCheckInContext = useCallback(async () => {
-    setLoadingOrg(true);
-    setLoadError('');
+  const loadInitialContext = useCallback(async () => {
+    setCheckingExistingToken(true);
     try {
-      const [orgs, existingToken] = await Promise.all([getOrgs(), getMyToken()]);
+      const existingToken = await getMyToken();
       if (existingToken) {
         navigate('/user/token', { replace: true });
         return;
       }
-      const matched =
-        (orgIdParam ? orgs.find((o) => o.id === orgIdParam) : null) || orgs[0] || null;
-      setOrg(matched);
-      if (!matched) {
-        setLoadError('Selected branch could not be found.');
-      }
-    } catch (err) {
-      setLoadError(getErrorMessage(err, 'Unable to load branch details.'));
+    } catch {
+      // Allow proceeding to scan even if pre-check had a transient issue
     } finally {
-      setLoadingOrg(false);
+      setCheckingExistingToken(false);
     }
-  }, [orgIdParam, navigate]);
+  }, [navigate]);
 
   useEffect(() => {
-    loadCheckInContext();
-  }, [loadCheckInContext]);
+    loadInitialContext();
+  }, [loadInitialContext]);
+
+  const scannedOrgMeta = useMemo(() => {
+    if (!scannedBranch) return null;
+    return {
+      id: scannedBranch.org_id,
+      name: scannedBranch.name,
+      lat: scannedBranch.lat,
+      lng: scannedBranch.lng,
+      radius_m: scannedBranch.radius_m,
+    };
+  }, [scannedBranch]);
 
   const geofence = useMemo(() => {
-    if (effectiveStatus !== 'granted' || !effectiveCoords || !org) return null;
+    if (effectiveStatus !== 'granted' || !effectiveCoords || !scannedOrgMeta) return null;
     return evaluateGeofence({
       userCoords: effectiveCoords,
       accuracy: effectiveAccuracy,
-      org,
+      org: scannedOrgMeta,
     });
-  }, [effectiveStatus, effectiveCoords, effectiveAccuracy, org]);
+  }, [effectiveStatus, effectiveCoords, effectiveAccuracy, scannedOrgMeta]);
 
   const locationGranted = effectiveStatus === 'granted' && Boolean(effectiveCoords);
   const locationBlocked =
     effectiveStatus === 'denied' ||
     effectiveStatus === 'insecure' ||
     effectiveStatus === 'unavailable';
-  const canAttemptScan = Boolean(locationGranted && geofence && !geofence.isClearlyOutside);
+  const canScan = Boolean(locationGranted && !lookingUp);
 
   const steps = useMemo(() => {
     const step1Status = locationGranted
@@ -93,59 +105,134 @@ export function UserCheckInPage() {
 
     const step2Status = !locationGranted
       ? 'pending'
-      : geofence?.isClearlyOutside
-        ? 'current'
-        : 'done';
-
-    const step3Status = !locationGranted
-      ? 'pending'
-      : geofence?.isClearlyOutside
-        ? 'blocked'
+      : scannedBranch
+        ? 'done'
         : 'current';
+
+    const step3Status = !locationGranted || !scannedBranch ? 'pending' : 'current';
 
     return [
       { id: 'location', label: '1. Allow location', status: step1Status },
-      { id: 'range', label: '2. Get within range', status: step2Status },
-      { id: 'qr', label: '3. Scan entrance QR', status: step3Status },
+      { id: 'qr', label: '2. Scan entrance QR', status: step2Status },
+      { id: 'service', label: '3. Pick service', status: step3Status },
     ];
-  }, [locationGranted, locationBlocked, geofence]);
+  }, [locationGranted, locationBlocked, scannedBranch]);
 
-  const submitJoin = useCallback(
+  const refreshScannedBranch = useCallback(async (orgId, { manual = false } = {}) => {
+    if (!orgId) return;
+    if (manual) setRefreshingBranch(true);
+    try {
+      const updated = await getOrgCheckInInfo(orgId);
+      setScannedBranch(updated);
+    } catch (err) {
+      if (manual) {
+        setFlowError(getErrorMessage(err, 'Unable to refresh branch counters right now.'));
+      }
+    } finally {
+      if (manual) setRefreshingBranch(false);
+    }
+  }, []);
+
+  const scannedOrgId = scannedBranch?.org_id || '';
+  const scannedServiceKeys = (scannedBranch?.services || [])
+    .map((s) => s.service)
+    .join(',');
+
+  useEffect(() => {
+    if (!scannedOrgId) return undefined;
+
+    const unsubEvents = subscribeEvents(scannedOrgId, (evt) => {
+      if (evt?.event === 'resync' || evt?.event === 'queue_update') {
+        refreshScannedBranch(scannedOrgId);
+      }
+    });
+
+    return () => {
+      unsubEvents?.();
+    };
+  }, [scannedOrgId, refreshScannedBranch]);
+
+  useEffect(() => {
+    if (!scannedOrgId || !scannedServiceKeys) return undefined;
+
+    const serviceKeys = scannedServiceKeys.split(',').filter(Boolean);
+    const unsubs = serviceKeys.map((serviceKey) =>
+      subscribeQueue(scannedOrgId, serviceKey, () => {
+        refreshScannedBranch(scannedOrgId);
+      })
+    );
+
+    return () => {
+      unsubs.forEach((u) => u?.());
+    };
+  }, [scannedOrgId, scannedServiceKeys, refreshScannedBranch]);
+
+  const handleLookupQr = useCallback(
     async (qrToken) => {
-      if (!org || !effectiveCoords || joining) return;
+      const trimmed = (qrToken || '').trim();
+      if (!trimmed || !effectiveCoords || lookingUp) return;
       unlockAlertAudio();
-      setJoining(true);
-      setJoinError('');
-      setJoinErrorCode('');
+      setLookingUp(true);
+      setFlowError('');
+      setFlowErrorCode('');
 
       try {
-        await joinQueue({
-          org_id: org.id,
-          service: serviceParam,
+        const branchInfo = await lookupBranchByQr({
+          qr_token: trimmed,
           lat: effectiveCoords.lat,
           lng: effectiveCoords.lng,
-          qr_token: qrToken,
         });
         setScannerOpen(false);
-        navigate('/user/token', { replace: true });
+        setScannedBranch(branchInfo);
+        setVerifiedQrToken(branchInfo.verified_qr_token || trimmed);
+        setVerifiedCoords(effectiveCoords);
+        setManualCode('');
       } catch (err) {
-        if (err?.code === 'ALREADY_IN_QUEUE') {
-          setScannerOpen(false);
-          navigate('/user/token', { replace: true });
-          return;
-        }
         const code = err?.code || '';
-        setJoinErrorCode(code);
+        setFlowErrorCode(code);
         if (code === 'INVALID_QR' || code === 'EXPIRED_QR') {
           setScannerOpen(false);
           setManualCode('');
         }
-        setJoinError(getErrorMessage(err, 'Could not join, try again.'));
+        setFlowError(getErrorMessage(err, 'Could not verify entrance QR. Try scanning again.'));
       } finally {
-        setJoining(false);
+        setLookingUp(false);
       }
     },
-    [org, effectiveCoords, joining, serviceParam, navigate]
+    [effectiveCoords, lookingUp]
+  );
+
+  const handleJoinService = useCallback(
+    async (serviceKey) => {
+      const activeCoords = effectiveCoords || verifiedCoords;
+      if (!scannedBranch || !verifiedQrToken || !activeCoords || joiningService) return;
+      unlockAlertAudio();
+      setJoiningService(serviceKey);
+      setFlowError('');
+      setFlowErrorCode('');
+
+      try {
+        await joinQueue({
+          org_id: scannedBranch.org_id,
+          service: serviceKey,
+          lat: activeCoords.lat,
+          lng: activeCoords.lng,
+          qr_token: verifiedQrToken,
+        });
+        navigate('/user/token', { replace: true });
+      } catch (err) {
+        if (err?.code === 'ALREADY_IN_QUEUE') {
+          navigate('/user/token', { replace: true });
+          return;
+        }
+        const code = err?.code || '';
+        setFlowErrorCode(code);
+        setFlowError(getErrorMessage(err, 'Could not join queue, try again.'));
+      } finally {
+        setJoiningService('');
+      }
+    },
+    [effectiveCoords, verifiedCoords, scannedBranch, verifiedQrToken, joiningService, navigate]
   );
 
   const handleManualSubmit = (e) => {
@@ -153,17 +240,28 @@ export function UserCheckInPage() {
     unlockAlertAudio();
     const trimmed = manualCode.trim();
     if (!trimmed) {
-      setJoinError('Please enter the entrance code shown at the branch.');
+      setFlowError('Please enter the entrance code shown at the branch.');
       return;
     }
-    submitJoin(trimmed);
+    handleLookupQr(trimmed);
   };
 
   const handleOpenScanner = () => {
     unlockAlertAudio();
-    setJoinError('');
-    setJoinErrorCode('');
+    setFlowError('');
+    setFlowErrorCode('');
     setScannerOpen(true);
+  };
+
+  const handleResetToScanner = (openCamera = false) => {
+    unlockAlertAudio();
+    setScannedBranch(null);
+    setVerifiedQrToken('');
+    setVerifiedCoords(null);
+    setJoiningService('');
+    setFlowError('');
+    setFlowErrorCode('');
+    setScannerOpen(openCamera);
   };
 
   const handleLogout = () => {
@@ -177,44 +275,55 @@ export function UserCheckInPage() {
         <Navbar user={user} onLogout={handleLogout} subtitle="QueueSmart" />
 
         <main className="flex-1 px-md py-lg flex flex-col gap-md pb-2xl">
-          <header className="flex items-center gap-sm">
-            <Link
-              to="/user"
-              aria-label="Back to services"
-              className="inline-flex items-center justify-center w-[44px] h-[44px] rounded-md bg-surface text-on-surface border border-border hover:bg-background shrink-0"
-            >
-              <ArrowLeft className="w-6 h-6" aria-hidden="true" />
-            </Link>
+          <header className="flex items-start justify-between gap-sm">
             <div className="min-w-0">
               <h1 className="font-headline text-headline-md text-on-surface">
-                Check in to join
+                {scannedBranch ? scannedBranch.name : 'Scan branch QR'}
               </h1>
-              <p className="font-body text-body-md text-muted truncate">
-                {org ? `${org.name} · ${getServiceLabel(serviceParam)}` : 'Loading branch...'}
+              <p className="font-body text-body-md text-muted">
+                {scannedBranch
+                  ? 'Select a service below to join its queue immediately'
+                  : 'Scan the entrance QR code at your bank branch to see open counters and wait times.'}
               </p>
             </div>
+            {scannedBranch && (
+              <div className="flex items-center gap-xs shrink-0">
+                <button
+                  type="button"
+                  onClick={() => refreshScannedBranch(scannedBranch.org_id, { manual: true })}
+                  disabled={refreshingBranch || Boolean(joiningService)}
+                  aria-label="Refresh branch counters"
+                  className="inline-flex items-center gap-1 h-[40px] px-sm rounded-md bg-surface border border-border font-label text-body-md text-on-surface hover:bg-background disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`w-4 h-4 ${refreshingBranch ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>Refresh</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleResetToScanner(false)}
+                  disabled={Boolean(joiningService)}
+                  className="inline-flex items-center gap-1.5 h-[40px] px-sm rounded-md bg-surface border border-border font-label text-body-md text-on-surface hover:bg-background disabled:opacity-50"
+                >
+                  <RotateCcw className="w-4 h-4" aria-hidden="true" />
+                  <span>Re-scan</span>
+                </button>
+              </div>
+            )}
           </header>
 
-          {loadingOrg ? (
+          {checkingExistingToken ? (
             <div className="flex flex-col gap-md">
-              <div className="h-32 rounded-lg bg-surface border border-border animate-pulse" />
+              <div className="h-24 rounded-lg bg-surface border border-border animate-pulse" />
               <div className="h-56 rounded-lg bg-surface border border-border animate-pulse" />
-            </div>
-          ) : !org ? (
-            <div className="bg-surface border border-border rounded-lg p-lg flex flex-col gap-md text-center">
-              <AlertBanner variant="error" title="Branch unavailable" message={loadError} />
-              <Link
-                to="/user"
-                className="inline-flex items-center justify-center h-[48px] px-lg rounded-md bg-primary text-on-primary font-label text-label-lg"
-              >
-                Pick a branch
-              </Link>
             </div>
           ) : (
             <>
               <CheckInSteps steps={steps} />
 
-              {/* Step 1 / Location Permission States */}
+              {/* Location Permission States */}
               {effectiveStatus === 'insecure' && (
                 <AlertBanner
                   variant="error"
@@ -297,25 +406,51 @@ export function UserCheckInPage() {
                 </div>
               )}
 
-              {/* Step 2 & 3: Distance Meter + QR Scanner + Manual Code Fallback */}
-              {locationGranted && (
+              {/* STEP 1: QR Scanner First */}
+              {!scannedBranch && (
                 <section
-                  aria-label="Distance and QR check-in"
+                  aria-label="Scan entrance QR"
                   className="bg-surface border border-border rounded-lg p-lg shadow-sm flex flex-col items-center gap-md"
                 >
-                  <DistanceMeter geofence={geofence} />
+                  {locationGranted ? (
+                    <div className="w-full flex items-center justify-between gap-sm px-md py-sm rounded-md bg-success-soft border border-success/20">
+                      <div className="flex items-center gap-xs text-success">
+                        <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                        <span className="font-label text-label-md">Location ready</span>
+                      </div>
+                      <span className="font-body text-body-md text-muted tabular-nums">
+                        {effectiveAccuracy ? `±${Math.round(effectiveAccuracy)}m GPS` : 'GPS ready'}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="w-full px-md py-sm rounded-md bg-background border border-border text-center font-body text-body-md text-muted">
+                      Allow location access above to unlock branch QR scanning.
+                    </div>
+                  )}
+
+                  <div className="w-16 h-16 rounded-full bg-primary-soft text-primary flex items-center justify-center">
+                    <QrCode className="w-8 h-8" aria-hidden="true" />
+                  </div>
+
+                  <div className="text-center">
+                    <h2 className="font-title text-title-md text-on-surface">
+                      Point camera at entrance QR
+                    </h2>
+                    <p className="font-body text-body-md text-muted mt-xs">
+                      We&apos;ll detect your branch and show live counter wait times.
+                    </p>
+                  </div>
 
                   <AlertBanner
                     variant="error"
-                    title="Check-in error"
-                    message={joinError}
+                    title="Verification failed"
+                    message={flowError}
                     className="w-full"
                     action={
-                      joinErrorCode === 'OUT_OF_RANGE' ? (
+                      flowErrorCode === 'OUT_OF_RANGE' ? (
                         <button
                           type="button"
                           onClick={() => {
-                            setSimOverride(null);
                             liveLocation.retry();
                           }}
                           className="inline-flex items-center gap-1 px-sm py-xs rounded-sm border border-border bg-background font-label text-body-md text-on-surface hover:bg-surface"
@@ -323,15 +458,15 @@ export function UserCheckInPage() {
                           <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
                           <span>Recheck location</span>
                         </button>
-                      ) : joinErrorCode === 'INVALID_QR' || joinErrorCode === 'EXPIRED_QR' ? (
+                      ) : flowErrorCode === 'INVALID_QR' || flowErrorCode === 'EXPIRED_QR' ? (
                         <button
                           type="button"
                           onClick={handleOpenScanner}
-                          disabled={!canAttemptScan || joining}
+                          disabled={!canScan}
                           className="inline-flex items-center gap-1 px-sm py-xs rounded-sm border border-border bg-background font-label text-body-md text-on-surface hover:bg-surface disabled:opacity-50"
                         >
                           <Camera className="w-3.5 h-3.5" aria-hidden="true" />
-                          <span>Rescan QR</span>
+                          <span>Scan Again</span>
                         </button>
                       ) : null
                     }
@@ -341,29 +476,29 @@ export function UserCheckInPage() {
                     <button
                       type="button"
                       onClick={handleOpenScanner}
-                      disabled={!canAttemptScan || joining}
+                      disabled={!canScan}
                       className="inline-flex items-center justify-center gap-xs w-full h-[48px] px-lg rounded-md bg-primary text-on-primary hover:opacity-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 transition-opacity duration-state-change disabled:bg-disabled disabled:text-on-disabled disabled:cursor-not-allowed"
                     >
                       <Camera className="w-5 h-5 shrink-0" aria-hidden="true" />
                       <span className="font-label text-label-lg">
-                        {joining ? 'Checking in...' : 'Scan entrance QR'}
+                        {lookingUp ? 'Verifying QR...' : 'Scan entrance QR'}
                       </span>
                     </button>
                   ) : (
                     <QrScanner
-                      active={scannerOpen && !joining}
-                      onScan={(code) => submitJoin(code)}
+                      active={scannerOpen && !lookingUp}
+                      onScan={(code) => handleLookupQr(code)}
                       onClose={() => setScannerOpen(false)}
                     />
                   )}
 
-                  {/* Manual-code fallback (only when within/near range) */}
+                  {/* Manual-code fallback */}
                   <form
                     onSubmit={handleManualSubmit}
                     className="w-full pt-md border-t border-border flex flex-col gap-xs"
                   >
                     <label htmlFor="manual-qr-code" className="font-label text-label-md text-muted">
-                      Can&apos;t scan? Enter code
+                      Can&apos;t scan? Enter entrance code
                     </label>
                     <div className="flex items-center gap-xs">
                       <input
@@ -373,37 +508,114 @@ export function UserCheckInPage() {
                         value={manualCode}
                         onChange={(e) => {
                           setManualCode(e.target.value);
-                          if (joinError) setJoinError('');
+                          if (flowError) setFlowError('');
                         }}
-                        disabled={!canAttemptScan || joining}
+                        disabled={!canScan}
                         className="flex-1 h-[44px] px-md rounded-md bg-surface border border-border text-body-md text-on-surface placeholder:text-muted focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none disabled:bg-background disabled:opacity-60"
                       />
                       <button
                         type="submit"
-                        disabled={!canAttemptScan || joining}
+                        disabled={!canScan}
                         className="inline-flex items-center justify-center h-[44px] px-md rounded-md bg-surface text-primary border border-primary font-label text-label-md hover:bg-primary-soft disabled:bg-disabled disabled:text-on-disabled disabled:border-border disabled:cursor-not-allowed shrink-0"
                       >
-                        {joining ? 'Joining...' : 'Submit'}
+                        {lookingUp ? 'Checking...' : 'Verify'}
                       </button>
                     </div>
                   </form>
+                </section>
+              )}
+
+              {/* STEP 2: Branch Services & Counters after QR scan */}
+              {scannedBranch && (
+                <section aria-label="Branch services and counters" className="flex flex-col gap-md">
+                  <div className="bg-surface border border-border rounded-lg p-md flex flex-col gap-sm">
+                    <div className="flex flex-wrap items-center justify-between gap-sm">
+                      <div className="flex items-center gap-xs min-w-0">
+                        <Building2 className="w-5 h-5 text-primary shrink-0" aria-hidden="true" />
+                        <span className="font-title text-title-md text-on-surface truncate">
+                          {scannedBranch.name}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-xs shrink-0">
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-success-soft text-success font-label text-xs">
+                          <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          QR verified
+                        </span>
+                        <ConnectionBadge orgId={scannedBranch.org_id} />
+                      </div>
+                    </div>
+                    {geofence && <DistanceMeter geofence={geofence} />}
+                  </div>
+
+                  <AlertBanner
+                    variant="error"
+                    title="Could not join queue"
+                    message={flowError}
+                    action={
+                      flowErrorCode === 'INVALID_QR' || flowErrorCode === 'EXPIRED_QR' ? (
+                        <button
+                          type="button"
+                          onClick={() => handleResetToScanner(true)}
+                          className="inline-flex items-center gap-1 px-sm py-xs rounded-sm border border-border bg-background font-label text-body-md text-on-surface hover:bg-surface"
+                        >
+                          <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Scan Again</span>
+                        </button>
+                      ) : flowErrorCode === 'OUT_OF_RANGE' ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            liveLocation.retry();
+                          }}
+                          className="inline-flex items-center gap-1 px-sm py-xs rounded-sm border border-border bg-background font-label text-body-md text-on-surface hover:bg-surface"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Recheck location</span>
+                        </button>
+                      ) : null
+                    }
+                  />
+
+                  <div className="flex flex-col gap-sm">
+                    <h2 className="font-title text-title-md text-on-surface">
+                      Available Services &amp; Counters
+                    </h2>
+                    {(scannedBranch.services || []).length === 0 ? (
+                      <div className="bg-surface border border-border rounded-lg p-md text-center font-body text-body-md text-muted">
+                        No services configured for this branch right now.
+                      </div>
+                    ) : (
+                      (scannedBranch.services || []).map((svc) => (
+                        <div
+                          key={svc.service}
+                          className={
+                            preferredService === svc.service
+                              ? 'rounded-lg ring-2 ring-primary ring-offset-2'
+                              : ''
+                          }
+                        >
+                          <ServiceCard
+                            service={svc.service}
+                            label={svc.label}
+                            waiting={svc.waiting}
+                            estimatedWaitSeconds={svc.estimated_wait_seconds}
+                            estimatedWaitMinutes={svc.estimated_wait_minutes}
+                            counters={svc.counters}
+                            actionLabel="Join queue"
+                            joining={joiningService === svc.service}
+                            disabled={Boolean(joiningService)}
+                            onJoin={(serviceKey) => handleJoinService(serviceKey)}
+                          />
+                        </div>
+                      ))
+                    )}
+                  </div>
                 </section>
               )}
             </>
           )}
         </main>
       </div>
-
-      {import.meta.env.DEV && (
-        <SimulateLocationPanel
-          org={org}
-          activePresetId={simOverride?.id || null}
-          onSelectPreset={(preset) => {
-            unlockAlertAudio();
-            setSimOverride(preset);
-          }}
-        />
-      )}
     </div>
   );
 }

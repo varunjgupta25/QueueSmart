@@ -6,11 +6,17 @@ from app.deps import get_current_user, get_repo, require_staff
 from app.engine import queue_engine
 from app.repo import QueueRepository
 from app.schemas import (
+    AddStaffRequest,
     CounterResponse,
+    CreateCounterRequest,
+    OkResponse,
     OrgQrResponse,
     OrgResponse,
     OrgStatsResponse,
+    QrLookupRequest,
+    QrLookupResponse,
     ServiceSummaryResponse,
+    StaffMemberResponse,
     TokenWaitResponse,
 )
 
@@ -36,6 +42,31 @@ def list_orgs(
     ]
 
 
+@router.post("/qr/lookup", response_model=QrLookupResponse)
+def lookup_org_by_qr(
+    body: QrLookupRequest,
+    _current_user: dict[str, Any] = Depends(get_current_user),
+    repo: QueueRepository = Depends(get_repo),
+) -> QrLookupResponse:
+    info = queue_engine.lookup_branch_by_qr(
+        repo=repo,
+        qr_token=body.qr_token,
+        lat=body.lat,
+        lng=body.lng,
+    )
+    return QrLookupResponse(**info)
+
+
+@router.get("/{org_id}/check-in-info", response_model=QrLookupResponse)
+def get_org_check_in_info(
+    org_id: str,
+    _current_user: dict[str, Any] = Depends(get_current_user),
+    repo: QueueRepository = Depends(get_repo),
+) -> QrLookupResponse:
+    info = queue_engine.get_org_check_in_info(repo, org_id)
+    return QrLookupResponse(**info)
+
+
 @router.get("/{org_id}/services", response_model=list[ServiceSummaryResponse])
 def list_org_services(
     org_id: str,
@@ -46,7 +77,11 @@ def list_org_services(
     return [ServiceSummaryResponse(**item) for item in summaries]
 
 
-@router.get("/{org_id}/counters", response_model=list[CounterResponse])
+@router.get(
+    "/{org_id}/counters",
+    response_model=list[CounterResponse],
+    response_model_exclude_none=True,
+)
 def list_org_counters(
     org_id: str,
     _staff_user: dict[str, Any] = Depends(require_staff),
@@ -54,6 +89,84 @@ def list_org_counters(
 ) -> list[CounterResponse]:
     counters = queue_engine.get_org_counters(repo, org_id)
     return [CounterResponse(**item) for item in counters]
+
+
+@router.post(
+    "/{org_id}/counters",
+    response_model=CounterResponse,
+    response_model_exclude_none=True,
+    status_code=201,
+)
+def create_org_counter(
+    org_id: str,
+    body: CreateCounterRequest,
+    _staff_user: dict[str, Any] = Depends(require_staff),
+    repo: QueueRepository = Depends(get_repo),
+) -> CounterResponse:
+    created = queue_engine.create_counter(
+        repo=repo,
+        org_id=org_id,
+        service=body.service,
+        counter_id=body.counter_id,
+        label=body.label,
+    )
+    return CounterResponse(**created)
+
+
+@router.delete("/{org_id}/counters/{counter_id}", response_model=OkResponse)
+def drop_org_counter(
+    org_id: str,
+    counter_id: str,
+    _staff_user: dict[str, Any] = Depends(require_staff),
+    repo: QueueRepository = Depends(get_repo),
+) -> OkResponse:
+    queue_engine.drop_counter(repo=repo, org_id=org_id, counter_id=counter_id)
+    return OkResponse(ok=True)
+
+
+@router.get("/{org_id}/staff", response_model=list[StaffMemberResponse])
+def list_org_staff_members(
+    org_id: str,
+    staff_user: dict[str, Any] = Depends(require_staff),
+    repo: QueueRepository = Depends(get_repo),
+) -> list[StaffMemberResponse]:
+    members = queue_engine.list_org_staff(
+        repo=repo, org_id=org_id, caller_email=staff_user["email"]
+    )
+    return [StaffMemberResponse(**item) for item in members]
+
+
+@router.post("/{org_id}/staff", response_model=StaffMemberResponse, status_code=201)
+def add_org_staff_member(
+    org_id: str,
+    body: AddStaffRequest,
+    staff_user: dict[str, Any] = Depends(require_staff),
+    repo: QueueRepository = Depends(get_repo),
+) -> StaffMemberResponse:
+    created = queue_engine.add_org_staff(
+        repo=repo,
+        org_id=org_id,
+        email=str(body.email),
+        role=body.role,
+        caller_email=staff_user["email"],
+    )
+    return StaffMemberResponse(**created)
+
+
+@router.delete("/{org_id}/staff/{email_or_id}", response_model=OkResponse)
+def remove_org_staff_member(
+    org_id: str,
+    email_or_id: str,
+    staff_user: dict[str, Any] = Depends(require_staff),
+    repo: QueueRepository = Depends(get_repo),
+) -> OkResponse:
+    queue_engine.remove_org_staff(
+        repo=repo,
+        org_id=org_id,
+        email_or_id=email_or_id,
+        caller_email=staff_user["email"],
+    )
+    return OkResponse(ok=True)
 
 
 @router.get("/{org_id}/queue", response_model=list[TokenWaitResponse])

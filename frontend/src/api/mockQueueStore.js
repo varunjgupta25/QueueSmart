@@ -31,10 +31,25 @@ function getChannel() {
 }
 
 function cloneSeed() {
+  const staffByOrg = {};
+  for (const org of seedData.orgs) {
+    staffByOrg[org.id] = [
+      {
+        id: 'staff@queuesmart.dev',
+        email: 'staff@queuesmart.dev',
+        org_id: org.id,
+        role: 'manager',
+        active: true,
+        added_at: new Date().toISOString(),
+      },
+    ];
+  }
   return JSON.parse(
     JSON.stringify({
       tokens: seedData.tokens,
       nextNumber: seedData.nextNumber,
+      counters: seedData.counters,
+      staffByOrg,
     })
   );
 }
@@ -98,6 +113,8 @@ function readState() {
         return {
           tokens: normalized,
           nextNumber: parsed.nextNumber,
+          counters: parsed.counters || JSON.parse(JSON.stringify(seedData.counters)),
+          staffByOrg: parsed.staffByOrg || cloneSeed().staffByOrg,
         };
       }
     }
@@ -115,6 +132,8 @@ function writeState(state, changedOrgId, changedService, broadcast = true) {
   const normalized = {
     tokens: recomputeQueue(state.tokens),
     nextNumber: state.nextNumber,
+    counters: state.counters || JSON.parse(JSON.stringify(seedData.counters)),
+    staffByOrg: state.staffByOrg || cloneSeed().staffByOrg,
   };
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
@@ -375,9 +394,9 @@ export function mockLeaveQueue() {
 }
 
 function resolveCounter(counterId) {
-  const numericId = Number(counterId);
-  for (const [orgId, list] of Object.entries(seedData.counters)) {
-    const found = list.find((c) => c.id === numericId);
+  const state = readState();
+  for (const [orgId, list] of Object.entries(state.counters || {})) {
+    const found = list.find((c) => String(c.id) === String(counterId));
     if (found) {
       return { orgId, counter: found };
     }
@@ -386,33 +405,30 @@ function resolveCounter(counterId) {
 }
 
 function findCounterInOrg(orgId, counterId) {
-  const list = seedData.counters[orgId] || [];
-  return list.find((c) => c.id === Number(counterId)) || null;
+  const state = readState();
+  const list = state.counters?.[orgId] || [];
+  return list.find((c) => String(c.id) === String(counterId)) || null;
 }
 
 export function mockGetCounters(orgId) {
-  const list = seedData.counters[orgId] || [];
   const state = readState();
-  return list.map((c) => {
-    if (c.status === 'closed') {
+  const list = state.counters?.[orgId] || [];
+  return list
+    .filter((c) => c.status !== 'closed')
+    .map((c) => {
+      const activeToken = state.tokens.find(
+        (t) =>
+          t.org_id === orgId &&
+          String(t.counter) === String(c.id) &&
+          (t.status === 'called' || t.status === 'serving')
+      );
       return {
         id: String(c.id),
         service: c.service,
-        status: 'closed',
+        status: activeToken ? 'busy' : 'idle',
+        ...(c.label ? { label: c.label } : {}),
       };
-    }
-    const activeToken = state.tokens.find(
-      (t) =>
-        t.org_id === orgId &&
-        Number(t.counter) === c.id &&
-        (t.status === 'called' || t.status === 'serving')
-    );
-    return {
-      id: String(c.id),
-      service: c.service,
-      status: activeToken ? 'busy' : 'idle',
-    };
-  });
+    });
 }
 
 export function mockCallNext(counterId, orgIdHint = 'o1') {
@@ -531,7 +547,7 @@ export function mockGetOrgStats(orgId) {
 
   const state = readState();
   const orgTokens = state.tokens.filter((t) => t.org_id === orgId);
-  const orgCounters = seedData.counters[orgId] || [];
+  const orgCounters = (state.counters?.[orgId] || []).filter((c) => c.status !== 'closed');
 
   const waitingByService = {};
   for (const svc of seedData.serviceCatalog) {
@@ -554,10 +570,12 @@ export function mockGetOrgStats(orgId) {
   const per_counter = orgCounters.map((c) => {
     const activeToken = orgTokens.find(
       (t) =>
-        Number(t.counter) === c.id &&
+        String(t.counter) === String(c.id) &&
         (t.status === 'called' || t.status === 'serving')
     );
-    const servedByCounter = doneTokens.filter((t) => Number(t.counter) === c.id).length;
+    const servedByCounter = doneTokens.filter(
+      (t) => String(t.counter) === String(c.id)
+    ).length;
     const status =
       c.status === 'closed' ? 'closed' : activeToken ? 'busy' : 'idle';
 
@@ -565,6 +583,7 @@ export function mockGetOrgStats(orgId) {
       counter_id: String(c.id),
       service: c.service,
       status,
+      ...(c.label ? { label: c.label } : {}),
       waiting: waitingByService[c.service] || 0,
       served_today: servedByCounter,
       avg_service_seconds: DEFAULT_SERVICE_SECONDS[c.service] || 180,
@@ -576,6 +595,181 @@ export function mockGetOrgStats(orgId) {
     avg_wait_minutes: avgWaitMinutes,
     per_counter,
   };
+}
+
+export function mockCreateCounter(orgId, { service, counter_id, label } = {}) {
+  const state = readState();
+  const list = state.counters?.[orgId];
+  if (!list) {
+    throw { error: 'Organization not found', code: 'ORG_NOT_FOUND' };
+  }
+  const cleanId = counter_id ? String(counter_id).trim() : String(list.length + 1);
+  if (list.some((c) => String(c.id) === cleanId)) {
+    throw { error: `Counter '${cleanId}' already exists.`, code: 'COUNTER_EXISTS' };
+  }
+  const entry = {
+    id: Number.isFinite(Number(cleanId)) ? Number(cleanId) : cleanId,
+    service: service || 'cash',
+    status: 'idle',
+    ...(label ? { label } : {}),
+  };
+  const nextCounters = {
+    ...state.counters,
+    [orgId]: [...list, entry],
+  };
+  writeState({ ...state, counters: nextCounters }, orgId, entry.service);
+  return { id: String(entry.id), service: entry.service, status: entry.status, ...(label ? { label } : {}) };
+}
+
+export function mockDropCounter(orgId, counterId) {
+  const state = readState();
+  const list = state.counters?.[orgId];
+  if (!list) {
+    throw { error: 'Organization not found', code: 'ORG_NOT_FOUND' };
+  }
+  const idx = list.findIndex((c) => String(c.id) === String(counterId));
+  if (idx === -1) {
+    throw { error: 'Counter not found', code: 'COUNTER_NOT_FOUND' };
+  }
+  const active = state.tokens.find(
+    (t) =>
+      t.org_id === orgId &&
+      String(t.counter) === String(counterId) &&
+      (t.status === 'called' || t.status === 'serving')
+  );
+  if (active) {
+    throw { error: 'Counter is currently serving a token.', code: 'COUNTER_BUSY' };
+  }
+  const removed = list[idx];
+  const nextCounters = {
+    ...state.counters,
+    [orgId]: list.filter((_, i) => i !== idx),
+  };
+  writeState({ ...state, counters: nextCounters }, orgId, removed.service);
+  return { ok: true };
+}
+
+export function mockGetOrgStaff(orgId) {
+  const orgExists = seedData.orgs.some((o) => o.id === orgId);
+  if (!orgExists) {
+    throw { error: 'Organization not found', code: 'ORG_NOT_FOUND' };
+  }
+  const state = readState();
+  return (state.staffByOrg?.[orgId] || []).filter((m) => m.active !== false);
+}
+
+export function mockAddOrgStaff(orgId, { email, role = 'staff' } = {}) {
+  const orgExists = seedData.orgs.some((o) => o.id === orgId);
+  if (!orgExists) {
+    throw { error: 'Organization not found', code: 'ORG_NOT_FOUND' };
+  }
+  const cleaned = String(email || '').trim().toLowerCase();
+  if (!cleaned) {
+    throw { error: 'Invalid email', code: 'INVALID_EMAIL' };
+  }
+  const state = readState();
+  const list = state.staffByOrg?.[orgId] || [];
+  const existing = list.find((m) => m.email === cleaned);
+  if (existing && existing.active !== false) {
+    throw { error: `'${cleaned}' is already an active staff member.`, code: 'STAFF_EXISTS' };
+  }
+  const member = {
+    id: cleaned,
+    email: cleaned,
+    org_id: orgId,
+    role: role === 'manager' ? 'manager' : 'staff',
+    active: true,
+    added_at: new Date().toISOString(),
+  };
+  const nextList = existing
+    ? list.map((m) => (m.email === cleaned ? member : m))
+    : [...list, member];
+  writeState(
+    { ...state, staffByOrg: { ...state.staffByOrg, [orgId]: nextList } },
+    null,
+    null,
+    false
+  );
+  return member;
+}
+
+export function mockRemoveOrgStaff(orgId, emailOrId) {
+  const orgExists = seedData.orgs.some((o) => o.id === orgId);
+  if (!orgExists) {
+    throw { error: 'Organization not found', code: 'ORG_NOT_FOUND' };
+  }
+  const key = String(emailOrId || '').trim().toLowerCase();
+  const state = readState();
+  const list = state.staffByOrg?.[orgId] || [];
+  const active = list.filter((m) => m.active !== false);
+  const target = active.find((m) => m.email === key || m.id === key);
+  if (!target) {
+    throw { error: 'Active staff member not found.', code: 'STAFF_NOT_FOUND' };
+  }
+  if (target.role === 'manager' && active.filter((m) => m.role === 'manager').length <= 1) {
+    throw { error: 'Cannot remove the last remaining manager.', code: 'LAST_MANAGER' };
+  }
+  const nextList = list.map((m) => (m.email === target.email ? { ...m, active: false } : m));
+  writeState(
+    { ...state, staffByOrg: { ...state.staffByOrg, [orgId]: nextList } },
+    null,
+    null,
+    false
+  );
+  return { ok: true };
+}
+
+export function mockGetOrgCheckInInfo(orgId) {
+  const org = seedData.orgs.find((o) => o.id === orgId);
+  if (!org) {
+    throw { error: 'Organization not found', code: 'ORG_NOT_FOUND' };
+  }
+  const stats = mockGetOrgStats(orgId);
+  const byService = new Map();
+  for (const row of stats.per_counter) {
+    if (row.status === 'closed') continue;
+    if (!byService.has(row.service)) {
+      byService.set(row.service, {
+        service: row.service,
+        label:
+          row.service === 'cash'
+            ? 'Cash Deposit & Withdrawal'
+            : row.service === 'loan'
+              ? 'Loan Enquiry'
+              : row.service === 'kyc'
+                ? 'KYC Verification'
+                : row.service === 'account'
+                  ? 'Account Opening'
+                  : row.service,
+        waiting: row.waiting || 0,
+        counters: [],
+        estimated_wait_seconds: (row.waiting || 0) * (row.avg_service_seconds || 180),
+        estimated_wait_minutes: Math.ceil(((row.waiting || 0) * (row.avg_service_seconds || 180)) / 60),
+        avg_service_seconds: row.avg_service_seconds || 180,
+      });
+    }
+    byService.get(row.service).counters.push({
+      id: row.counter_id,
+      label: row.label || null,
+      status: row.status,
+    });
+  }
+  return {
+    org_id: org.id,
+    name: org.name,
+    type: org.type,
+    lat: org.lat,
+    lng: org.lng,
+    radius_m: org.radius_m,
+    services: Array.from(byService.values()),
+  };
+}
+
+export function mockLookupBranchByQr({ qr_token }) {
+  if (!qr_token || String(qr_token).trim() === 'bad-qr') {
+    throw { error: 'Invalid entrance QR code.', code: 'INVALID_QR' };
+  }
+  return mockGetOrgCheckInInfo(seedData.orgs[0].id);
 }
 
 export function getMockServiceTokens(orgId, service) {

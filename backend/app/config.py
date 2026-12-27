@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     otp_lockout_seconds: int = 3600
     otp_request_window_seconds: int = 900
     otp_max_requests_per_window: int = 5
+    staff_emails: str = ""
+    staff_email: str = ""
 
     model_config = SettingsConfigDict(
         env_file=ENV_FILE,

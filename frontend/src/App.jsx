@@ -3,7 +3,6 @@ import { AuthProvider } from './auth/AuthContext';
 import { ProtectedRoute } from './auth/ProtectedRoute';
 import { LoginPage } from './pages/LoginPage';
 import { VerifyOtpPage } from './pages/VerifyOtpPage';
-import { UserBranchServicePage } from './pages/user/UserBranchServicePage';
 import { UserCheckInPage } from './pages/user/UserCheckInPage';
 import { UserLiveTokenPage } from './pages/user/UserLiveTokenPage';
 import { OrgLoginPage } from './pages/org/OrgLoginPage';
@@ -24,7 +23,7 @@ export default function App() {
             path="/user"
             element={
               <ProtectedRoute requiredRole="user" loginPath="/login">
-                <UserBranchServicePage />
+                <UserCheckInPage />
               </ProtectedRoute>
             }
           />
@@ -58,6 +57,22 @@ export default function App() {
             path="/org"
             element={
               <ProtectedRoute requiredRole="staff" loginPath="/org/login">
+                <Navigate to="/org/dashboard" replace />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/org/dashboard"
+            element={
+              <ProtectedRoute requiredRole="staff" loginPath="/org/login">
+                <OrgDashboardPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/org/counter"
+            element={
+              <ProtectedRoute requiredRole="staff" loginPath="/org/login">
                 <OrgCounterPage />
               </ProtectedRoute>
             }
@@ -71,18 +86,10 @@ export default function App() {
             }
           />
           <Route
-            path="/org/dashboard"
-            element={
-              <ProtectedRoute requiredRole="staff" loginPath="/org/login">
-                <OrgDashboardPage />
-              </ProtectedRoute>
-            }
-          />
-          <Route
             path="/org/*"
             element={
               <ProtectedRoute requiredRole="staff" loginPath="/org/login">
-                <Navigate to="/org" replace />
+                <Navigate to="/org/dashboard" replace />
               </ProtectedRoute>
             }
           />

@@ -43,9 +43,15 @@ const ERROR_MESSAGES = {
   COUNTER_BUSY: () => 'Finish or skip the current token before calling the next one.',
   COUNTER_CLOSED: () => 'This counter is currently closed.',
   NO_TOKEN_AT_COUNTER: () => 'There is no active token at this counter.',
-  NO_ACTIVE_TOKEN: () => 'There is no active token at this counter.',
+  NO_ACTIVE_TOKEN: () => 'No active queue token was found.',
   INVALID_TRANSITION: () => 'That action is not allowed for the token’s current status.',
   COUNTER_NOT_FOUND: () => 'Selected counter could not be found.',
+  COUNTER_EXISTS: () => 'A counter with that ID already exists.',
+  INVALID_SERVICE: () => 'Please choose a valid service name.',
+  STAFF_EXISTS: () => 'That email is already an active staff member.',
+  STAFF_NOT_FOUND: () => 'Active staff member could not be found.',
+  LAST_MANAGER: () => 'Cannot remove the last remaining manager.',
+  INVALID_EMAIL: () => 'Please enter a valid email address.',
 };
 
 export function getErrorMessage(

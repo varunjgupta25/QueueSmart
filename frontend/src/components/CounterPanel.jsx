@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { ArrowRight, Check, Clock, SkipForward, UserCheck } from 'lucide-react';
 import { GRACE_SECONDS } from '../config';
 import {
+  formatCounterLabel,
   formatMinutesSince,
   formatTokenNumber,
   getServiceLabel,
@@ -59,7 +60,7 @@ export function CounterPanel({
         </div>
         <div className="flex flex-col gap-xs">
           <h2 className="font-title text-title-md text-on-surface">
-            No customer currently at Counter {counter.id}
+            No customer currently at {formatCounterLabel(counter)}
           </h2>
           <p className="font-body text-body-md text-muted">
             {nextWaitingToken
@@ -110,7 +111,7 @@ export function CounterPanel({
       <header className="flex flex-wrap items-center justify-between gap-md">
         <div className="flex items-center gap-sm">
           <span className="font-label text-label-lg text-muted">
-            Counter {counter.id} · Now serving
+            {formatCounterLabel(counter)} · Now serving
           </span>
           <StatusBadge status={activeToken.status} />
         </div>
