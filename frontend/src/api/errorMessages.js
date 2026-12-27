@@ -32,10 +32,15 @@ const ERROR_MESSAGES = {
     err?.error && /within\s+\d+/i.test(err.error)
       ? `${err.error} Move closer and try again.`
       : 'You appear to be outside the branch check-in radius. Move closer and try again.',
-  INVALID_QR: () =>
-    'Invalid entrance QR code. Please scan the branch entrance display again.',
+  INVALID_QR: (err) =>
+    err?.error || 'Scan this QR inside QueueSmart. Invalid entrance QR code.',
+  NON_QUEUESMART_QR: () =>
+    'Scan this QR inside QueueSmart. This code is not a valid QueueSmart entrance QR.',
   EXPIRED_QR: () =>
     'This entrance QR code expired. Scan the refreshed code on the entrance display.',
+  LOW_GPS_ACCURACY: (err) =>
+    err?.error ||
+    'Your GPS accuracy is too low for check-in. Move near an open area and retry location.',
   ORG_NOT_FOUND: () => 'Selected branch was not found. Please pick another branch.',
   SERVICE_NOT_FOUND: () => 'Selected service is unavailable right now.',
   NOT_IN_QUEUE: () => 'No active queue token was found.',

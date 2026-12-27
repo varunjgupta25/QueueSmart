@@ -23,6 +23,7 @@ def join_queue(
         service=body.service,
         lat=body.lat,
         lng=body.lng,
+        accuracy=body.accuracy,
         qr_token=body.qr_token,
     )
     return TokenResponse(**token)

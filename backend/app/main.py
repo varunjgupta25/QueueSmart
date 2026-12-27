@@ -48,22 +48,23 @@ async def lifespan(app_instance: FastAPI):
 settings = get_settings()
 
 
-def _build_allowed_origins(client_url: str) -> list[str]:
+def _build_allowed_origins(*origin_lists: str) -> list[str]:
     origins: list[str] = []
-    for raw in client_url.split(","):
-        origin = raw.strip().rstrip("/")
-        if not origin:
-            continue
-        if origin not in origins:
-            origins.append(origin)
-        if "://localhost:" in origin or origin.endswith("://localhost"):
-            alt = origin.replace("://localhost", "://127.0.0.1", 1)
-            if alt not in origins:
-                origins.append(alt)
-        elif "://127.0.0.1:" in origin or origin.endswith("://127.0.0.1"):
-            alt = origin.replace("://127.0.0.1", "://localhost", 1)
-            if alt not in origins:
-                origins.append(alt)
+    for raw_list in origin_lists:
+        for raw in (raw_list or "").split(","):
+            origin = raw.strip().rstrip("/")
+            if not origin:
+                continue
+            if origin not in origins:
+                origins.append(origin)
+            if "://localhost:" in origin or origin.endswith("://localhost"):
+                alt = origin.replace("://localhost", "://127.0.0.1", 1)
+                if alt not in origins:
+                    origins.append(alt)
+            elif "://127.0.0.1:" in origin or origin.endswith("://127.0.0.1"):
+                alt = origin.replace("://127.0.0.1", "://localhost", 1)
+                if alt not in origins:
+                    origins.append(alt)
     return origins
 
 
@@ -79,7 +80,7 @@ app = FastAPI(title="QueueSmart Backend", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=_build_allowed_origins(settings.client_url),
+    allow_origins=_build_allowed_origins(settings.client_url, settings.allowed_origins),
     allow_origin_regex=_LAN_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["*"],

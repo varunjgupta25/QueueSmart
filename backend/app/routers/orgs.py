@@ -2,6 +2,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends
 
+from app.config import get_settings
 from app.deps import get_current_user, get_repo, require_staff
 from app.engine import queue_engine
 from app.repo import QueueRepository
@@ -28,6 +29,10 @@ def list_orgs(
     _current_user: dict[str, Any] = Depends(get_current_user),
     repo: QueueRepository = Depends(get_repo),
 ) -> list[OrgResponse]:
+    configured_radius = float(get_settings().qr_geofence_radius_meters)
+    normalized_radius = (
+        int(configured_radius) if configured_radius.is_integer() else configured_radius
+    )
     orgs = repo.list_orgs()
     return [
         OrgResponse(
@@ -36,7 +41,7 @@ def list_orgs(
             type=org["type"],
             lat=float(org["lat"]),
             lng=float(org["lng"]),
-            radius_m=org["radius_m"],
+            radius_m=normalized_radius,
         )
         for org in sorted(orgs, key=lambda item: str(item.get("id", "")))
     ]
@@ -45,7 +50,7 @@ def list_orgs(
 @router.post("/qr/lookup", response_model=QrLookupResponse)
 def lookup_org_by_qr(
     body: QrLookupRequest,
-    _current_user: dict[str, Any] = Depends(get_current_user),
+    current_user: dict[str, Any] = Depends(get_current_user),
     repo: QueueRepository = Depends(get_repo),
 ) -> QrLookupResponse:
     info = queue_engine.lookup_branch_by_qr(
@@ -53,6 +58,8 @@ def lookup_org_by_qr(
         qr_token=body.qr_token,
         lat=body.lat,
         lng=body.lng,
+        accuracy=body.accuracy,
+        user_email=current_user["email"],
     )
     return QrLookupResponse(**info)
 

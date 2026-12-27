@@ -6,6 +6,12 @@ const GEOLOCATION_OPTIONS = {
   maximumAge: 5000,
 };
 
+const FRESH_GEOLOCATION_OPTIONS = {
+  enableHighAccuracy: true,
+  timeout: 10000,
+  maximumAge: 0,
+};
+
 /**
  * Watches browser geolocation in memory only.
  * Never persists or logs coordinates.
@@ -21,6 +27,16 @@ export function useLocation({ autoStart = true } = {}) {
     if (watchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
       navigator.geolocation.clearWatch(watchIdRef.current);
       watchIdRef.current = null;
+    }
+  }, []);
+
+  const handlePositionError = useCallback((err) => {
+    if (err?.code === 1) {
+      setStatus('denied');
+    } else if (err?.code === 3) {
+      setStatus('timeout');
+    } else {
+      setStatus('unavailable');
     }
   }, []);
 
@@ -48,18 +64,46 @@ export function useLocation({ autoStart = true } = {}) {
         setAccuracy(position.coords.accuracy);
         setStatus('granted');
       },
-      (err) => {
-        if (err.code === 1) {
-          setStatus('denied');
-        } else if (err.code === 3) {
-          setStatus('timeout');
-        } else {
-          setStatus('unavailable');
-        }
-      },
+      handlePositionError,
       GEOLOCATION_OPTIONS
     );
-  }, [clearWatch]);
+  }, [clearWatch, handlePositionError]);
+
+  const forceRefresh = useCallback(() => {
+    if (typeof window !== 'undefined' && !window.isSecureContext) {
+      setStatus('insecure');
+      return Promise.resolve(null);
+    }
+
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setStatus('unavailable');
+      return Promise.resolve(null);
+    }
+
+    setStatus('asking');
+
+    return new Promise((resolve) => {
+      navigator.geolocation.getCurrentPosition(
+        (position) => {
+          const nextCoords = {
+            lat: position.coords.latitude,
+            lng: position.coords.longitude,
+          };
+          const nextAccuracy = position.coords.accuracy;
+          setCoords(nextCoords);
+          setAccuracy(nextAccuracy);
+          setStatus('granted');
+          startWatch();
+          resolve({ coords: nextCoords, accuracy: nextAccuracy });
+        },
+        (err) => {
+          handlePositionError(err);
+          resolve(null);
+        },
+        FRESH_GEOLOCATION_OPTIONS
+      );
+    });
+  }, [handlePositionError, startWatch]);
 
   useEffect(() => {
     if (autoStart) {
@@ -74,7 +118,8 @@ export function useLocation({ autoStart = true } = {}) {
     coords,
     accuracy,
     status,
-    retry: startWatch,
+    retry: forceRefresh,
+    forceRefresh,
     stop: clearWatch,
   };
 }

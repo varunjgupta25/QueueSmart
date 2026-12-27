@@ -229,7 +229,7 @@ def test_qr_lookup_returns_branch_services_counters_and_enforces_qr_geofence():
         bad_qr = client.post(
             "/api/orgs/qr/lookup",
             headers=user_headers,
-            json={"qr_token": "QS.123.bad", "lat": SEED_ORG["lat"], "lng": SEED_ORG["lng"]},
+            json={"qr_token": "QS1:bad", "lat": SEED_ORG["lat"], "lng": SEED_ORG["lng"]},
         )
         assert bad_qr.status_code == 403
         assert bad_qr.json()["code"] == "INVALID_QR"

@@ -119,7 +119,14 @@ export async function getServices(orgId) {
 }
 
 // TEMP: real call lands when backend queue join endpoint is swapped in
-export async function joinQueue({ org_id, service, lat = 0, lng = 0, qr_token = '' }) {
+export async function joinQueue({
+  org_id,
+  service,
+  lat = 0,
+  lng = 0,
+  accuracy,
+  qr_token = '',
+}) {
   if (USE_MOCKS) {
     assertMockSessionValid();
     await delay(250);
@@ -127,7 +134,14 @@ export async function joinQueue({ org_id, service, lat = 0, lng = 0, qr_token = 
   }
   return request('/api/queue/join', {
     method: 'POST',
-    body: JSON.stringify({ org_id, service, lat, lng, qr_token }),
+    body: JSON.stringify({
+      org_id,
+      service,
+      lat,
+      lng,
+      ...(typeof accuracy === 'number' && Number.isFinite(accuracy) ? { accuracy } : {}),
+      qr_token,
+    }),
   });
 }
 
@@ -254,7 +268,7 @@ export async function dropCounter(orgId, counterId) {
   );
 }
 
-export async function lookupBranchByQr({ qr_token, lat, lng }) {
+export async function lookupBranchByQr({ qr_token, lat, lng, accuracy }) {
   if (USE_MOCKS) {
     assertMockSessionValid();
     await delay(150);
@@ -267,6 +281,7 @@ export async function lookupBranchByQr({ qr_token, lat, lng }) {
       qr_token,
       ...(typeof lat === 'number' ? { lat } : {}),
       ...(typeof lng === 'number' ? { lng } : {}),
+      ...(typeof accuracy === 'number' && Number.isFinite(accuracy) ? { accuracy } : {}),
     }),
   });
 }

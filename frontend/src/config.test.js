@@ -46,3 +46,16 @@ test('getApiBaseUrl and getWsBaseUrl use same-origin Vite proxy URLs on https or
     globalThis.window = prevWindow;
   }
 });
+
+test('getApiBaseUrl and getWsBaseUrl stay relative/proxy when no external VITE_API_BASE is set on vercel-like https origin', () => {
+  const prevWindow = globalThis.window;
+  globalThis.window = {
+    location: { hostname: 'queuesmart.vercel.app', host: 'queuesmart.vercel.app', protocol: 'https:' },
+  };
+  try {
+    assert.equal(getApiBaseUrl(), '');
+    assert.equal(getWsBaseUrl(), 'wss://queuesmart.vercel.app');
+  } finally {
+    globalThis.window = prevWindow;
+  }
+});

@@ -11,6 +11,12 @@ function pickBackCameraIndex(cameraList) {
   return backIdx >= 0 ? backIdx : 0;
 }
 
+function isEmbeddedWebView() {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /WhatsApp|FBAN|FBAV|Instagram|Line|MicroMessenger|\bwv\b/i.test(ua);
+}
+
 export function QrScanner({ active, onScan, onClose }) {
   const rawId = useId().replace(/:/g, '');
   const containerId = `qs-qr-reader-${rawId}`;
@@ -22,6 +28,8 @@ export function QrScanner({ active, onScan, onClose }) {
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
   const [restartNonce, setRestartNonce] = useState(0);
+  const [cameraStalled, setCameraStalled] = useState(false);
+  const inAppWebView = isEmbeddedWebView();
 
   const qrInstanceRef = useRef(null);
   const isStoppingRef = useRef(false);
@@ -85,7 +93,14 @@ export function QrScanner({ active, onScan, onClose }) {
     let cancelled = false;
     hasDecodedRef.current = false;
     setScannerState('asking');
+    setCameraStalled(false);
     setErrorDetail('');
+
+    const stallTimer = setTimeout(() => {
+      if (!cancelled) {
+        setCameraStalled(true);
+      }
+    }, 4000);
 
     async function start() {
       await stopScanner();
@@ -201,6 +216,7 @@ export function QrScanner({ active, onScan, onClose }) {
 
     return () => {
       cancelled = true;
+      clearTimeout(stallTimer);
       document.removeEventListener('visibilitychange', handleVisibility);
       stopScanner();
     };
@@ -234,9 +250,13 @@ export function QrScanner({ active, onScan, onClose }) {
 
         {scannerState === 'asking' && (
           <div className="absolute inset-0 bg-on-surface/90 text-on-primary p-md flex flex-col items-center justify-center text-center gap-xs">
-            <p className="font-label text-label-md">Asking camera permission...</p>
+            <p className="font-label text-label-md">
+              {cameraStalled ? 'Camera still starting...' : 'Asking camera permission...'}
+            </p>
             <p className="font-body text-body-md text-on-primary/80">
-              Allow camera access to scan the entrance QR code.
+              {cameraStalled || inAppWebView
+                ? 'Opened inside WhatsApp or an in-app browser? Open this page directly in Chrome or enter the QS1: code below.'
+                : 'Allow camera access to scan the entrance QR code.'}
             </p>
           </div>
         )}
@@ -279,6 +299,14 @@ export function QrScanner({ active, onScan, onClose }) {
           </div>
         )}
       </div>
+
+      {(cameraStalled || inAppWebView || scannerState === 'denied' || scannerState === 'error' || scannerState === 'no-camera') && (
+        <AlertBanner
+          variant="info"
+          title="Camera stalled in an in-app browser?"
+          message="If you opened this link in WhatsApp or an embedded WebView, tap the menu (⋮) and choose Open in Chrome, or paste the QS1: code below."
+        />
+      )}
 
       {scannerState === 'scanning' && (
         <div className="flex flex-wrap items-center justify-between gap-xs">

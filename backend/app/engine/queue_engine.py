@@ -9,6 +9,7 @@ from app.config import (
     ETA_WINDOW,
     GRACE_SECONDS,
     QR_ROTATION_SECONDS,
+    get_settings,
 )
 from app.errors import ApiError
 from app.events import notify
@@ -37,6 +38,94 @@ def _validate_coordinates(lat: float, lng: float) -> None:
         or lng > 180.0
     ):
         raise ApiError(400, "INVALID_COORDINATES", "Invalid latitude or longitude.")
+
+
+def _validate_accuracy(accuracy: float | None) -> None:
+    if accuracy is None:
+        return
+    if not math.isfinite(accuracy) or accuracy < 0:
+        raise ApiError(400, "INVALID_COORDINATES", "Invalid GPS accuracy.")
+    max_accuracy = float(get_settings().qr_max_accuracy_meters)
+    if accuracy > max_accuracy:
+        raise ApiError(
+            403,
+            "LOW_GPS_ACCURACY",
+            (
+                f"GPS accuracy (±{accuracy:.0f}m) is too low for branch check-in "
+                f"(max ±{max_accuracy:.0f}m). Move to an open area or enable precise location."
+            ),
+        )
+
+
+def _format_radius_m(radius_m: float) -> int | float:
+    return int(radius_m) if float(radius_m).is_integer() else radius_m
+
+
+def _resolve_qr_geofence(
+    org: dict[str, Any], qr_payload: dict[str, Any]
+) -> tuple[float, float, float]:
+    configured_radius = float(get_settings().qr_geofence_radius_meters)
+    branch_lat = float(qr_payload["lat"]) if "lat" in qr_payload else float(org["lat"])
+    branch_lng = float(qr_payload["lng"]) if "lng" in qr_payload else float(org["lng"])
+    branch_radius = (
+        float(qr_payload["radius_m"])
+        if "radius_m" in qr_payload
+        else configured_radius
+    )
+    return branch_lat, branch_lng, branch_radius
+
+
+def _safe_nonce_doc_id(raw_key: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_.:-]", "_", raw_key)
+
+
+def _consume_qr_nonces(
+    repo: QueueRepository,
+    qr_payload: dict[str, Any],
+    user_email: str,
+    current_time: datetime,
+) -> None:
+    nonce = str(qr_payload.get("nonce") or "").strip()
+    if not nonce:
+        return
+    clean_email = user_email.strip().lower()
+    exp_ts = int(qr_payload.get("exp") or int(current_time.timestamp()) + 60)
+    grace = int(get_settings().qr_grace_seconds)
+    ttl_end = exp_ts + max(0, grace)
+    kind = str(qr_payload.get("kind") or "entrance")
+
+    if kind == "checkin":
+        if not repo.consume_qr_nonce_atomic(
+            _safe_nonce_doc_id(f"checkin:{nonce}"), ttl_end, current_time
+        ):
+            raise ApiError(
+                403,
+                "INVALID_QR",
+                "This check-in QR session has already been used. Please scan the live entrance display.",
+            )
+        parent_nonce = str(qr_payload.get("parent_nonce") or "").strip()
+        if parent_nonce:
+            if not repo.consume_qr_nonce_atomic(
+                _safe_nonce_doc_id(f"entrance:{parent_nonce}:{clean_email}"),
+                ttl_end,
+                current_time,
+            ):
+                raise ApiError(
+                    403,
+                    "INVALID_QR",
+                    "This entrance QR code was already used. Please scan the live entrance display.",
+                )
+    else:
+        if not repo.consume_qr_nonce_atomic(
+            _safe_nonce_doc_id(f"entrance:{nonce}:{clean_email}"),
+            ttl_end,
+            current_time,
+        ):
+            raise ApiError(
+                403,
+                "INVALID_QR",
+                "This entrance QR code was already used. Please scan the live entrance display.",
+            )
 
 
 def _haversine_meters(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
@@ -565,13 +654,14 @@ def get_org_check_in_info(
             }
         )
 
+    configured_radius = float(get_settings().qr_geofence_radius_meters)
     return {
         "org_id": str(org["id"]),
         "name": str(org["name"]),
         "type": str(org["type"]),
         "lat": float(org["lat"]),
         "lng": float(org["lng"]),
-        "radius_m": org["radius_m"],
+        "radius_m": _format_radius_m(configured_radius),
         "services": services,
     }
 
@@ -581,48 +671,63 @@ def lookup_branch_by_qr(
     qr_token: str,
     lat: float | None = None,
     lng: float | None = None,
+    accuracy: float | None = None,
+    user_email: str | None = None,
     now: Callable[[], datetime] = utc_now,
 ) -> dict[str, Any]:
-    """Resolve an entrance QR token to its branch, validate geofence if given, and return services."""
+    """Verify a signed `QS1:` QR payload, branch-pinned geofence, and replay state."""
     current_time = now()
     now_ts = int(current_time.timestamp())
-    matched_org: dict[str, Any] | None = None
-    expired_match = False
+    qr_payload = verify_qr_token(org_id=None, qr_token=qr_token, now_ts=now_ts)
 
-    for org in repo.list_orgs():
-        try:
-            verify_qr_token(org_id=str(org["id"]), qr_token=qr_token, now_ts=now_ts)
-            matched_org = org
-            break
-        except ApiError as exc:
-            if exc.code == "EXPIRED_QR":
-                expired_match = True
-
+    org_id = str(qr_payload["org_id"])
+    matched_org = repo.get_org(org_id)
     if matched_org is None:
-        if expired_match:
-            raise ApiError(
-                403,
-                "EXPIRED_QR",
-                "Entrance QR code has expired. Please scan again.",
-            )
         raise ApiError(403, "INVALID_QR", "Invalid entrance QR code.")
 
+    nonce = str(qr_payload.get("nonce") or "").strip()
+    if nonce and user_email:
+        clean_email = user_email.strip().lower()
+        kind = str(qr_payload.get("kind") or "entrance")
+        key = (
+            _safe_nonce_doc_id(f"checkin:{nonce}")
+            if kind == "checkin"
+            else _safe_nonce_doc_id(f"entrance:{nonce}:{clean_email}")
+        )
+        if repo.is_qr_nonce_consumed(key, current_time):
+            raise ApiError(
+                403,
+                "INVALID_QR",
+                "This entrance QR code was already used. Please scan the live entrance display.",
+            )
+
+    branch_lat, branch_lng, branch_radius = _resolve_qr_geofence(matched_org, qr_payload)
+
+    _validate_accuracy(accuracy)
     if lat is not None and lng is not None:
         _validate_coordinates(lat, lng)
-        distance_m = _haversine_meters(
-            lat, lng, float(matched_org["lat"]), float(matched_org["lng"])
-        )
-        if distance_m > float(matched_org["radius_m"]):
+        distance_m = _haversine_meters(lat, lng, branch_lat, branch_lng)
+        if distance_m > branch_radius:
+            display_radius = _format_radius_m(branch_radius)
             raise ApiError(
                 403,
                 "OUT_OF_RANGE",
-                f"You must be within {matched_org['radius_m']}m of the branch (currently {distance_m:.0f}m away).",
+                f"You must be within {display_radius}m of the branch (currently {distance_m:.0f}m away).",
             )
 
-    info = get_org_check_in_info(repo, str(matched_org["id"]), now=lambda: current_time)
+    info = get_org_check_in_info(repo, org_id, now=lambda: current_time)
+    info["lat"] = branch_lat
+    info["lng"] = branch_lng
+    info["radius_m"] = _format_radius_m(branch_radius)
     info["verified_qr_token"] = create_qr_token(
-        org_id=str(matched_org["id"]),
+        org_id=org_id,
         expires_at_ts=now_ts + 300,
+        issued_at_ts=now_ts,
+        lat=branch_lat,
+        lng=branch_lng,
+        radius_m=branch_radius,
+        parent_nonce=nonce or None,
+        kind="checkin",
     )
     return info
 
@@ -673,17 +778,30 @@ def get_org_qr(
     org_id: str,
     now: Callable[[], datetime] = utc_now,
 ) -> dict[str, Any]:
-    """Generate a rotating 60-second signed QR check-in payload for the org."""
+    """Generate a rotating signed `QS1:` QR check-in payload pinned to the branch coordinates."""
     org = repo.get_org(org_id)
     if org is None:
         raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
 
+    settings = get_settings()
+    ttl_seconds = int(settings.qr_ttl_seconds)
+    branch_radius = float(settings.qr_geofence_radius_meters)
+
     current_time = now()
-    expires_at_ts = int(current_time.timestamp()) + QR_ROTATION_SECONDS
-    qr_token = create_qr_token(org_id=org_id, expires_at_ts=expires_at_ts)
+    now_ts = int(current_time.timestamp())
+    expires_at_ts = now_ts + ttl_seconds
+    qr_token = create_qr_token(
+        org_id=org_id,
+        expires_at_ts=expires_at_ts,
+        issued_at_ts=now_ts,
+        lat=float(org["lat"]),
+        lng=float(org["lng"]),
+        radius_m=branch_radius,
+        kind="entrance",
+    )
     return {
         "qr_token": qr_token,
-        "expires_in": QR_ROTATION_SECONDS,
+        "expires_in": ttl_seconds,
     }
 
 
@@ -865,9 +983,10 @@ def join_queue(
     lat: float,
     lng: float,
     qr_token: str,
+    accuracy: float | None = None,
     now: Callable[[], datetime] = utc_now,
 ) -> dict[str, Any]:
-    """Validate QR token & geofence, join a service queue, and return the contract Token."""
+    """Validate `QS1:` QR, replay nonce, GPS accuracy, and branch-pinned geofence, then join."""
     org = repo.get_org(org_id)
     if org is None:
         raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
@@ -884,16 +1003,32 @@ def join_queue(
         )
 
     _validate_coordinates(lat, lng)
+    _validate_accuracy(accuracy)
     current_time = now()
-    verify_qr_token(org_id=org_id, qr_token=qr_token, now_ts=int(current_time.timestamp()))
+    qr_payload = verify_qr_token(
+        org_id=org_id,
+        qr_token=qr_token,
+        now_ts=int(current_time.timestamp()),
+    )
 
-    distance_m = _haversine_meters(lat, lng, float(org["lat"]), float(org["lng"]))
-    if distance_m > float(org["radius_m"]):
+    branch_lat, branch_lng, branch_radius = _resolve_qr_geofence(org, qr_payload)
+    distance_m = _haversine_meters(lat, lng, branch_lat, branch_lng)
+    if distance_m > branch_radius:
+        display_radius = _format_radius_m(branch_radius)
         raise ApiError(
             403,
             "OUT_OF_RANGE",
-            f"You must be within {org['radius_m']}m of the branch (currently {distance_m:.0f}m away).",
+            f"You must be within {display_radius}m of the branch (currently {distance_m:.0f}m away).",
         )
+
+    if repo.get_active_token_doc_for_user(user_email) is not None:
+        raise ApiError(
+            409,
+            "ALREADY_IN_QUEUE",
+            "User already has an active queue token.",
+        )
+
+    _consume_qr_nonces(repo, qr_payload, user_email, current_time)
 
     token_doc = repo.create_token_atomic(
         user_email=user_email,

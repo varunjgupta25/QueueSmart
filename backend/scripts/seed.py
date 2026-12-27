@@ -1,3 +1,4 @@
+import argparse
 from pathlib import Path
 import sys
 
@@ -15,7 +16,7 @@ SEED_ORG = {
     "type": "bank",
     "lat": 19.0760,
     "lng": 72.8777,
-    "radius_m": 50,
+    "radius_m": 25,
 }
 
 SEED_COUNTERS = [
@@ -49,9 +50,16 @@ SEED_STAFF_USER = {
 }
 
 
-def seed_database(repo: QueueRepository) -> dict[str, object]:
+def seed_database(
+    repo: QueueRepository, overwrite_org: bool = False
+) -> dict[str, object]:
     """Idempotently seed 1 Mumbai bank org, 3 counters, and 1 staff user."""
-    org = repo.upsert_org(SEED_ORG)
+    existing_org = repo.get_org(SEED_ORG["id"])
+    if existing_org is None or overwrite_org:
+        org = repo.upsert_org(SEED_ORG)
+    else:
+        org = existing_org
+
     counters = [repo.upsert_counter(counter) for counter in SEED_COUNTERS]
     now = utc_now()
     staff = repo.upsert_user(
@@ -79,11 +87,21 @@ def seed_database(repo: QueueRepository) -> dict[str, object]:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Seed QueueSmart Firestore data.")
+    parser.add_argument(
+        "--overwrite-org",
+        "--force",
+        dest="overwrite_org",
+        action="store_true",
+        help="Overwrite existing org lat, lng, and radius_m (25m) in Firestore.",
+    )
+    args = parser.parse_args()
+
     client = get_firestore_client()
     repo = FirestoreRepository(client)
-    result = seed_database(repo)
+    result = seed_database(repo, overwrite_org=args.overwrite_org)
     print(
-        f"Seeded org={result['org']['id']}, "
+        f"Seeded org={result['org']['id']} (radius_m={result['org'].get('radius_m')}, overwrite={args.overwrite_org}), "
         f"counters={len(result['counters'])}, "
         f"staff={result['staff_user']['email']}"
     )

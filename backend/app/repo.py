@@ -113,6 +113,10 @@ class QueueRepository(Protocol):
         self, token_doc_id: str, now: datetime, grace_seconds: int
     ) -> dict[str, Any] | None: ...
     def mark_token_alerted_atomic(self, token_doc_id: str) -> bool: ...
+    def consume_qr_nonce_atomic(
+        self, nonce_key: str, expires_at_ts: int, now: datetime
+    ) -> bool: ...
+    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool: ...
 
 
 class FirestoreRepository:
@@ -127,6 +131,7 @@ class FirestoreRepository:
         self._tokens = client.collection("tokens")
         self._sequences = client.collection("token_sequences")
         self._service_stats = client.collection("service_stats")
+        self._qr_nonces = client.collection("qr_nonces")
 
     def get_user(self, email: str) -> dict[str, Any] | None:
         snap = self._users.document(email.strip().lower()).get()
@@ -282,6 +287,14 @@ class FirestoreRepository:
 
         return _txn(transaction)
 
+    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
+        now_ts = int(now.timestamp())
+        snap = self._qr_nonces.document(nonce_key).get()
+        if not snap.exists:
+            return False
+        existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
+        return existing_exp > now_ts
+
     def deactivate_org_staff_atomic(
         self, org_id: str, email_or_id: str, now: datetime
     ) -> dict[str, Any]:
@@ -383,6 +396,14 @@ class FirestoreRepository:
 
         return _txn(transaction)
 
+    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
+        now_ts = int(now.timestamp())
+        snap = self._qr_nonces.document(nonce_key).get()
+        if not snap.exists:
+            return False
+        existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
+        return existing_exp > now_ts
+
     def deactivate_counter_atomic(
         self, org_id: str, counter_id: str, now: datetime
     ) -> dict[str, Any]:
@@ -439,6 +460,14 @@ class FirestoreRepository:
 
         return _txn(transaction)
 
+    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
+        now_ts = int(now.timestamp())
+        snap = self._qr_nonces.document(nonce_key).get()
+        if not snap.exists:
+            return False
+        existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
+        return existing_exp > now_ts
+
     def heal_orphaned_counter_atomic(self, counter_id: str) -> bool:
         counter_ref = self._counters.document(counter_id)
         transaction = self._db.transaction()
@@ -465,6 +494,14 @@ class FirestoreRepository:
             return True
 
         return _txn(transaction)
+
+    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
+        now_ts = int(now.timestamp())
+        snap = self._qr_nonces.document(nonce_key).get()
+        if not snap.exists:
+            return False
+        existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
+        return existing_exp > now_ts
 
     def list_tokens_for_org(self, org_id: str) -> list[dict[str, Any]]:
         query = self._tokens.where(filter=FieldFilter("org_id", "==", org_id))
@@ -548,6 +585,14 @@ class FirestoreRepository:
 
         return _txn(transaction)
 
+    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
+        now_ts = int(now.timestamp())
+        snap = self._qr_nonces.document(nonce_key).get()
+        if not snap.exists:
+            return False
+        existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
+        return existing_exp > now_ts
+
     def delete_active_token_for_user(self, email: str) -> dict[str, Any] | None:
         normalized = email.strip().lower()
         user_query = self._tokens.where(filter=FieldFilter("user_email", "==", normalized))
@@ -586,6 +631,14 @@ class FirestoreRepository:
             return {**token, "_doc_id": doc_id}
 
         return _txn(transaction)
+
+    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
+        now_ts = int(now.timestamp())
+        snap = self._qr_nonces.document(nonce_key).get()
+        if not snap.exists:
+            return False
+        existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
+        return existing_exp > now_ts
 
     def get_service_stats(self, org_id: str, service: str) -> dict[str, Any] | None:
         snap = self._service_stats.document(f"{org_id}_{service}").get()
@@ -639,6 +692,14 @@ class FirestoreRepository:
 
         return _txn(transaction)
 
+    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
+        now_ts = int(now.timestamp())
+        snap = self._qr_nonces.document(nonce_key).get()
+        if not snap.exists:
+            return False
+        existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
+        return existing_exp > now_ts
+
     def skip_token_atomic(self, counter_id: str, now: datetime) -> dict[str, Any]:
         counter_ref = self._counters.document(counter_id)
         now_iso = to_iso_utc(now)
@@ -672,6 +733,14 @@ class FirestoreRepository:
             return {**updated_token, "_doc_id": token_doc_id}
 
         return _txn(transaction)
+
+    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
+        now_ts = int(now.timestamp())
+        snap = self._qr_nonces.document(nonce_key).get()
+        if not snap.exists:
+            return False
+        existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
+        return existing_exp > now_ts
 
     def complete_token_atomic(
         self, counter_id: str, now: datetime, eta_window: int
@@ -730,6 +799,14 @@ class FirestoreRepository:
 
         return _txn(transaction)
 
+    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
+        now_ts = int(now.timestamp())
+        snap = self._qr_nonces.document(nonce_key).get()
+        if not snap.exists:
+            return False
+        existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
+        return existing_exp > now_ts
+
     def expire_called_token_atomic(
         self, token_doc_id: str, now: datetime, grace_seconds: int
     ) -> dict[str, Any] | None:
@@ -768,6 +845,14 @@ class FirestoreRepository:
 
         return _txn(transaction)
 
+    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
+        now_ts = int(now.timestamp())
+        snap = self._qr_nonces.document(nonce_key).get()
+        if not snap.exists:
+            return False
+        existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
+        return existing_exp > now_ts
+
     def mark_token_alerted_atomic(self, token_doc_id: str) -> bool:
         token_ref = self._tokens.document(token_doc_id)
         transaction = self._db.transaction()
@@ -785,6 +870,48 @@ class FirestoreRepository:
 
         return _txn(transaction)
 
+    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
+        now_ts = int(now.timestamp())
+        snap = self._qr_nonces.document(nonce_key).get()
+        if not snap.exists:
+            return False
+        existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
+        return existing_exp > now_ts
+
+    def consume_qr_nonce_atomic(
+        self, nonce_key: str, expires_at_ts: int, now: datetime
+    ) -> bool:
+        nonce_ref = self._qr_nonces.document(nonce_key)
+        now_ts = int(now.timestamp())
+        transaction = self._db.transaction()
+
+        @firestore.transactional
+        def _txn(txn: firestore.Transaction) -> bool:
+            snap = next(iter(txn.get(nonce_ref)), None)
+            if snap is not None and snap.exists:
+                existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
+                if existing_exp > now_ts:
+                    return False
+            txn.set(
+                nonce_ref,
+                {
+                    "nonce_key": nonce_key,
+                    "expires_at_ts": int(expires_at_ts),
+                    "used_at": to_iso_utc(now),
+                },
+            )
+            return True
+
+        return _txn(transaction)
+
+    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
+        now_ts = int(now.timestamp())
+        snap = self._qr_nonces.document(nonce_key).get()
+        if not snap.exists:
+            return False
+        existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
+        return existing_exp > now_ts
+
 
 class FakeRepository:
     """Thread-safe in-memory repository for pytest (simulates Firestore semantics)."""
@@ -799,6 +926,7 @@ class FakeRepository:
         self.tokens: dict[str, dict[str, Any]] = {}
         self.token_sequences: dict[str, dict[str, int]] = {}
         self.service_stats: dict[str, dict[str, Any]] = {}
+        self.qr_nonces: dict[str, int] = {}
 
     def get_user(self, email: str) -> dict[str, Any] | None:
         with self._lock:
@@ -1342,3 +1470,20 @@ class FakeRepository:
                 return False
             token["alerted"] = True
             return True
+
+    def consume_qr_nonce_atomic(
+        self, nonce_key: str, expires_at_ts: int, now: datetime
+    ) -> bool:
+        now_ts = int(now.timestamp())
+        with self._lock:
+            existing_exp = self.qr_nonces.get(nonce_key)
+            if existing_exp is not None and existing_exp > now_ts:
+                return False
+            self.qr_nonces[nonce_key] = int(expires_at_ts)
+            return True
+
+    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
+        now_ts = int(now.timestamp())
+        with self._lock:
+            existing_exp = self.qr_nonces.get(nonce_key)
+            return existing_exp is not None and existing_exp > now_ts

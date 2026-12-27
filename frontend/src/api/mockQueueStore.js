@@ -332,11 +332,11 @@ export function mockJoinQueue({ org_id, service, lat, lng, qr_token }) {
     throw { error: 'Outside branch radius', code: 'OUT_OF_RANGE' };
   }
 
-  // TEMP: mock QR verification ("QS-DEMO-QR" succeeds; "QS-DEMO-EXPIRED" simulates expired QR)
-  if (qr_token === 'QS-DEMO-EXPIRED') {
+  // TEMP: mock QR verification ("QS1:demo-mumbai" succeeds; "QS1:demo-expired" simulates expired QR)
+  if (qr_token === 'QS1:demo-expired') {
     throw { error: 'QR expired', code: 'EXPIRED_QR' };
   }
-  if (qr_token !== 'QS-DEMO-QR') {
+  if (!String(qr_token).startsWith('QS1:') || qr_token === 'QS1:bad') {
     throw { error: 'Invalid QR', code: 'INVALID_QR' };
   }
 
@@ -533,7 +533,7 @@ export function mockGetOrgQr(orgId) {
     throw { error: 'Organization not found', code: 'ORG_NOT_FOUND' };
   }
   return {
-    qr_token: 'QS-DEMO-QR',
+    qr_token: 'QS1:demo-mumbai',
     expires_in: 60,
   };
 }
@@ -766,10 +766,17 @@ export function mockGetOrgCheckInInfo(orgId) {
 }
 
 export function mockLookupBranchByQr({ qr_token }) {
-  if (!qr_token || String(qr_token).trim() === 'bad-qr') {
-    throw { error: 'Invalid entrance QR code.', code: 'INVALID_QR' };
+  const trimmed = String(qr_token || '').trim();
+  if (!trimmed.startsWith('QS1:') || trimmed === 'QS1:bad') {
+    throw { error: 'Scan this QR inside QueueSmart. Invalid entrance QR code.', code: 'INVALID_QR' };
   }
-  return mockGetOrgCheckInInfo(seedData.orgs[0].id);
+  if (trimmed === 'QS1:demo-expired') {
+    throw { error: 'QR expired', code: 'EXPIRED_QR' };
+  }
+  return {
+    ...mockGetOrgCheckInInfo(seedData.orgs[0].id),
+    verified_qr_token: trimmed,
+  };
 }
 
 export function getMockServiceTokens(orgId, service) {

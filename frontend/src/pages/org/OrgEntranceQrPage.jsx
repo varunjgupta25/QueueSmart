@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { QRCodeSVG } from 'qrcode.react';
-import { Maximize2, Minimize2, RefreshCw } from 'lucide-react';
+import { Maximize2, Minimize2, Pause, Play, RefreshCw } from 'lucide-react';
 import { getOrgQr, getOrgs } from '../../api';
 import { useAuth } from '../../auth/AuthContext';
 import { AlertBanner } from '../../components/AlertBanner';
@@ -26,12 +26,15 @@ export function OrgEntranceQrPage() {
   const [loading, setLoading] = useState(true);
   const [reconnecting, setReconnecting] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [pausedForInspect, setPausedForInspect] = useState(false);
 
   const kioskRef = useRef(null);
   const refreshTimerRef = useRef(null);
   const retryTimerRef = useRef(null);
   const retryAttemptRef = useRef(0);
   const mountedRef = useRef(true);
+  const pausedRef = useRef(false);
+  const pendingQrRef = useRef(null);
 
   const fullscreenSupported =
     typeof document !== 'undefined' && Boolean(document.fullscreenEnabled);
@@ -99,12 +102,17 @@ export function OrgEntranceQrPage() {
         const expiresAt = Date.now() + expiresIn * 1000;
         retryAttemptRef.current = 0;
 
-        setQrState({
+        const nextQr = {
           qr_token: res.qr_token,
           expires_in: expiresIn,
           expiresAt,
-        });
-        setSecondsLeft(expiresIn);
+        };
+        if (pausedRef.current) {
+          pendingQrRef.current = nextQr;
+        } else {
+          setQrState(nextQr);
+          setSecondsLeft(expiresIn);
+        }
         setReconnecting(false);
         setLoading(false);
 
@@ -166,9 +174,26 @@ export function OrgEntranceQrPage() {
     navigate('/org/login', { replace: true });
   };
 
+  const handleToggleInspectPause = () => {
+    const nextPaused = !pausedForInspect;
+    pausedRef.current = nextPaused;
+    setPausedForInspect(nextPaused);
+    if (!nextPaused && pendingQrRef.current) {
+      const pending = pendingQrRef.current;
+      pendingQrRef.current = null;
+      const remaining = Math.max(0, Math.ceil((pending.expiresAt - Date.now()) / 1000));
+      if (remaining > 5) {
+        setQrState(pending);
+        setSecondsLeft(remaining);
+      } else {
+        fetchQr(selectedOrgId);
+      }
+    }
+  };
+
   const selectedOrg = orgs.find((o) => o.id === selectedOrgId) || null;
-  const isExpired = Boolean(qrState && secondsLeft <= 0);
-  const showValidQr = Boolean(qrState && !isExpired);
+  const isOverdue = Boolean(qrState && secondsLeft <= 0);
+  const showValidQr = Boolean(qrState);
 
   return (
     <div className="min-h-screen bg-background text-on-surface font-body flex flex-col">
@@ -192,6 +217,9 @@ export function OrgEntranceQrPage() {
               </h1>
               <span className="font-body text-body-md text-muted">
                 Entrance check-in kiosk · Refreshes every 60s
+                {selectedOrg
+                  ? ` · ${selectedOrg.radius_m ?? 25}m geofence (${Number(selectedOrg.lat).toFixed(4)}, ${Number(selectedOrg.lng).toFixed(4)})`
+                  : ''}
               </span>
             </div>
 
@@ -225,6 +253,28 @@ export function OrgEntranceQrPage() {
             ) : (
               <LiveBadge large ariaLabel="Live QR rotation active" />
             )}
+
+            <button
+              type="button"
+              onClick={handleToggleInspectPause}
+              className={`inline-flex items-center gap-xs h-[40px] px-md rounded-md border font-label text-label-md ${
+                pausedForInspect
+                  ? 'bg-primary-soft border-primary text-primary'
+                  : 'bg-surface border-border text-on-surface hover:bg-background'
+              }`}
+            >
+              {pausedForInspect ? (
+                <>
+                  <Play className="w-4 h-4" aria-hidden="true" />
+                  <span>Resume rotation</span>
+                </>
+              ) : (
+                <>
+                  <Pause className="w-4 h-4" aria-hidden="true" />
+                  <span>Pause rotation</span>
+                </>
+              )}
+            </button>
 
             {fullscreenSupported && (
               <button
@@ -283,12 +333,18 @@ export function OrgEntranceQrPage() {
 
                   <div className="text-left flex flex-col gap-xs">
                     <p className="font-headline text-headline-md text-on-surface tabular-nums">
-                      Refreshes in 0:{String(secondsLeft).padStart(2, '0')}
+                      {pausedForInspect
+                        ? 'Rotation paused for inspection'
+                        : isOverdue
+                          ? 'Rotating code (grace active)...'
+                          : `Refreshes in 0:${String(secondsLeft).padStart(2, '0')}`}
                     </p>
                     <p className="font-body text-body-md text-muted">
                       {reconnecting
-                        ? 'Refresh failed — retrying while current code remains valid.'
-                        : 'This code refreshes automatically before expiry.'}
+                        ? 'Refresh failed — retrying while current code remains in grace window.'
+                        : pausedForInspect
+                          ? 'Resume rotation when done inspecting to display the next code.'
+                          : 'This code rotates smoothly before expiry.'}
                     </p>
                   </div>
                 </div>

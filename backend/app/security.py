@@ -1,6 +1,9 @@
+import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import json
+import os
 import secrets
 from typing import Any
 
@@ -85,32 +88,117 @@ def decode_access_token(token: str, secret: str | None = None) -> dict[str, Any]
     return payload
 
 
-def create_qr_token(org_id: str, expires_at_ts: int, secret: str | None = None) -> str:
-    """Mint an HMAC-SHA256 signed entrance QR token bound to `org_id` and `expires_at_ts`."""
-    signing_key = (secret if secret is not None else require_jwt_secret()).encode("utf-8")
-    message = f"qr:{org_id}:{int(expires_at_ts)}".encode("utf-8")
-    sig = hmac.new(signing_key, message, hashlib.sha256).hexdigest()[:24]
-    return f"QS.{int(expires_at_ts)}.{sig}"
+def _get_qr_signing_secret(secret: str | None = None) -> str:
+    if secret is not None and secret.strip():
+        return secret.strip()
+    env_secret = os.getenv("QR_SIGNING_SECRET", "").strip()
+    if env_secret:
+        return env_secret
+    settings_secret = (get_settings().qr_signing_secret or "").strip()
+    if settings_secret:
+        return settings_secret
+    return require_jwt_secret()
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _b64url_decode(encoded: str) -> bytes:
+    padding = "=" * ((4 - (len(encoded) % 4)) % 4)
+    return base64.urlsafe_b64decode((encoded + padding).encode("ascii"))
+
+
+def create_qr_token(
+    org_id: str,
+    expires_at_ts: int,
+    secret: str | None = None,
+    *,
+    lat: float | None = None,
+    lng: float | None = None,
+    radius_m: float | None = None,
+    nonce: str | None = None,
+    parent_nonce: str | None = None,
+    issued_at_ts: int | None = None,
+    kind: str = "entrance",
+) -> str:
+    """Mint an HMAC-SHA256 signed `QS1:` QR payload bound to branch coordinates, radius, and nonce."""
+    settings = get_settings()
+    signing_key = _get_qr_signing_secret(secret).encode("utf-8")
+    exp_ts = int(expires_at_ts)
+    iat_ts = int(issued_at_ts if issued_at_ts is not None else exp_ts - int(settings.qr_ttl_seconds))
+    raw_payload: dict[str, Any] = {
+        "org_id": str(org_id),
+        "nonce": nonce or secrets.token_hex(8),
+        "kind": kind,
+        "iat": iat_ts,
+        "exp": exp_ts,
+    }
+    if parent_nonce:
+        raw_payload["parent_nonce"] = str(parent_nonce)
+    if lat is not None:
+        raw_payload["lat"] = float(lat)
+    if lng is not None:
+        raw_payload["lng"] = float(lng)
+    if radius_m is not None:
+        raw_payload["radius_m"] = float(radius_m)
+
+    canonical = json.dumps(raw_payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    b64_payload = _b64url_encode(canonical)
+    sig = hmac.new(signing_key, f"QS1:{b64_payload}".encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    return f"QS1:{b64_payload}.{sig}"
 
 
 def verify_qr_token(
-    org_id: str,
+    org_id: str | None,
     qr_token: str,
     now_ts: int,
     secret: str | None = None,
-) -> None:
-    """Validate entrance QR token signature (constant-time) and expiration."""
+    grace_seconds: int | None = None,
+) -> dict[str, Any]:
+    """Validate `QS1:` QR signature (constant-time), branch binding, and expiry + grace window."""
     cleaned = (qr_token or "").strip()
-    parts = cleaned.split(".")
-    if len(parts) != 3 or parts[0] != "QS" or not parts[1].isdigit() or not parts[2]:
+    if not cleaned.startswith("QS1:"):
+        raise ApiError(
+            403,
+            "INVALID_QR",
+            "Scan this QR inside QueueSmart. Invalid entrance QR code.",
+        )
+
+    body = cleaned[4:]
+    parts = body.split(".")
+    if len(parts) != 2 or not parts[0] or not parts[1]:
         raise ApiError(403, "INVALID_QR", "Invalid entrance QR code.")
 
-    expires_at_ts = int(parts[1])
-    provided_sig = parts[2]
-    expected_sig = create_qr_token(org_id, expires_at_ts, secret=secret).split(".")[2]
+    b64_payload, provided_sig = parts
+    signing_key = _get_qr_signing_secret(secret).encode("utf-8")
+    expected_sig = hmac.new(
+        signing_key, f"QS1:{b64_payload}".encode("utf-8"), hashlib.sha256
+    ).hexdigest()[:32]
 
     if not hmac.compare_digest(expected_sig, provided_sig):
         raise ApiError(403, "INVALID_QR", "Invalid entrance QR code.")
 
-    if now_ts >= expires_at_ts:
+    try:
+        payload = json.loads(_b64url_decode(b64_payload).decode("utf-8"))
+    except Exception as exc:
+        raise ApiError(403, "INVALID_QR", "Invalid entrance QR code.") from exc
+
+    if not isinstance(payload, dict) or not payload.get("org_id") or "exp" not in payload:
+        raise ApiError(403, "INVALID_QR", "Invalid entrance QR code.")
+
+    if org_id is not None and str(payload["org_id"]) != str(org_id):
+        raise ApiError(403, "INVALID_QR", "Invalid entrance QR code.")
+
+    settings = get_settings()
+    effective_grace = int(
+        grace_seconds if grace_seconds is not None else settings.qr_grace_seconds
+    )
+    exp_ts = int(payload["exp"])
+    if now_ts >= exp_ts + max(0, effective_grace):
         raise ApiError(403, "EXPIRED_QR", "Entrance QR code has expired. Please scan again.")
+
+    return {
+        **payload,
+        "in_grace": now_ts >= exp_ts,
+    }

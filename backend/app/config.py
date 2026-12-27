@@ -19,11 +19,18 @@ QR_ROTATION_SECONDS = 60
 
 class Settings(BaseSettings):
     client_url: str = "http://localhost:5173"
+    allowed_origins: str = ""
     firebase_project_id: str | None = None
     firebase_key_path: str | None = None
+    firebase_credentials_json: str | None = None
     jwt_secret: str | None = None
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 1440
+    qr_geofence_radius_meters: float = 25.0
+    qr_ttl_seconds: int = 60
+    qr_grace_seconds: int = 20
+    qr_max_accuracy_meters: float = 150.0
+    qr_signing_secret: str | None = None
     smtp_host: str = "smtp.gmail.com"
     smtp_port: int = 587
     smtp_user: str | None = None

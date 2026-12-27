@@ -44,6 +44,20 @@ export function getApiBaseUrl() {
 
 export function getWsBaseUrl() {
   const configured = (import.meta.env?.VITE_WS_URL || '').trim().replace(/\/$/, '');
+  const apiConfigured = (
+    import.meta.env?.VITE_API_BASE ||
+    import.meta.env?.VITE_API_URL ||
+    ''
+  )
+    .trim()
+    .replace(/\/$/, '');
+
+  if (configured && !isLoopbackHost(getOriginHostname(configured))) {
+    return configured;
+  }
+  if (!configured && apiConfigured && !isLoopbackHost(getOriginHostname(apiConfigured))) {
+    return apiConfigured.replace(/^http(s?):/, 'ws$1:');
+  }
 
   if (typeof window !== 'undefined' && window.location?.hostname) {
     const pageHost = window.location.hostname;

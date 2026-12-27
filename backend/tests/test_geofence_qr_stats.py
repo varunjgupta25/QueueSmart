@@ -212,8 +212,22 @@ def test_join_expired_qr_returns_403_expired_qr():
     )
     assert tok["status"] == "waiting"
 
-    # 60 seconds later (exact expiry boundary) -> EXPIRED_QR
-    at_expiry = issued_at + timedelta(seconds=QR_ROTATION_SECONDS)
+    # 60s..79s later -> accepted within 20s QR_GRACE_SECONDS window
+    within_grace = issued_at + timedelta(seconds=QR_ROTATION_SECONDS + 10)
+    tok2 = queue_engine.join_queue(
+        repo=repo,
+        user_email="grace@test.com",
+        org_id=SEED_ORG["id"],
+        service="cash",
+        lat=SEED_ORG["lat"],
+        lng=SEED_ORG["lng"],
+        qr_token=qr_payload["qr_token"],
+        now=lambda: within_grace,
+    )
+    assert tok2["status"] == "waiting"
+
+    # Past TTL + grace window (60 + 20 = 80s) -> EXPIRED_QR
+    past_grace = issued_at + timedelta(seconds=QR_ROTATION_SECONDS + 20)
     with pytest.raises(Exception) as exc_info:
         queue_engine.join_queue(
             repo=repo,
@@ -223,7 +237,7 @@ def test_join_expired_qr_returns_403_expired_qr():
             lat=SEED_ORG["lat"],
             lng=SEED_ORG["lng"],
             qr_token=qr_payload["qr_token"],
-            now=lambda: at_expiry,
+            now=lambda: past_grace,
         )
     assert getattr(exc_info.value, "code", None) == "EXPIRED_QR"
     assert getattr(exc_info.value, "status_code", None) == 403
@@ -278,7 +292,7 @@ def test_org_qr_endpoint_auth_and_contract_shape():
         assert res.status_code == 200
         body = res.json()
         assert set(body.keys()) == {"qr_token", "expires_in"}
-        assert isinstance(body["qr_token"], str) and body["qr_token"].startswith("QS.")
+        assert isinstance(body["qr_token"], str) and body["qr_token"].startswith("QS1:")
         assert body["expires_in"] == 60
 
 
@@ -549,3 +563,218 @@ def test_org_queue_endpoint_auth_and_service_filter():
         )
         assert all_active.status_code == 200
         assert {t["service"] for t in all_active.json()} == {"cash", "loan"}
+
+
+def test_two_branches_branch_pinned_25m_geofence_and_qs1_security(monkeypatch):
+    monkeypatch.setenv("QR_SIGNING_SECRET", "branch-qr-signing-secret-test")
+    monkeypatch.setenv("QR_MAX_ACCURACY_METERS", "50")
+
+    repo = FakeRepository()
+    seed_database(repo)
+    pune_org = {
+        "id": "org-pune-west",
+        "name": "QueueSmart Bank - Pune West Branch",
+        "type": "bank",
+        "lat": 18.5204,
+        "lng": 73.8567,
+        "radius_m": 25,
+    }
+    repo.upsert_org(pune_org)
+    repo.upsert_counter(
+        {
+            "id": "counter-pune-cash-1",
+            "org_id": pune_org["id"],
+            "service": "cash",
+            "status": "idle",
+            "current_token_id": None,
+        }
+    )
+    app.dependency_overrides[get_repo] = lambda: repo
+
+    staff_headers = _auth("staff@test.com", "staff")
+    u1_headers = _auth("branch-u1@test.com")
+    u2_headers = _auth("branch-u2@test.com")
+
+    with TestClient(app) as client:
+        mumbai_qr = client.get(
+            f"/api/orgs/{SEED_ORG['id']}/qr", headers=staff_headers
+        ).json()["qr_token"]
+        pune_qr = client.get(
+            f"/api/orgs/{pune_org['id']}/qr", headers=staff_headers
+        ).json()["qr_token"]
+
+        assert mumbai_qr.startswith("QS1:")
+        assert pune_qr.startswith("QS1:")
+        assert mumbai_qr != pune_qr
+
+        # Non-QS1 payment URI / legacy prefix rejected before geofence
+        for non_qs1 in ("upi://pay?pa=bank@upi", "https://evil.example/qr", "QS.123.abc"):
+            bad = client.post(
+                "/api/orgs/qr/lookup",
+                headers=u1_headers,
+                json={"qr_token": non_qs1, "lat": SEED_ORG["lat"], "lng": SEED_ORG["lng"]},
+            )
+            assert bad.status_code == 403
+            assert bad.json()["code"] == "INVALID_QR"
+
+        # Scanning Pune QR while physically at Mumbai -> 403 OUT_OF_RANGE
+        wrong_branch = client.post(
+            "/api/orgs/qr/lookup",
+            headers=u1_headers,
+            json={"qr_token": pune_qr, "lat": SEED_ORG["lat"], "lng": SEED_ORG["lng"]},
+        )
+        assert wrong_branch.status_code == 403
+        assert wrong_branch.json()["code"] == "OUT_OF_RANGE"
+
+        # 33m north of Pune branch -> outside 25m default geofence
+        outside_25m = client.post(
+            "/api/orgs/qr/lookup",
+            headers=u1_headers,
+            json={
+                "qr_token": pune_qr,
+                "lat": pune_org["lat"] + 0.0003,
+                "lng": pune_org["lng"],
+            },
+        )
+        assert outside_25m.status_code == 403
+        assert outside_25m.json()["code"] == "OUT_OF_RANGE"
+        assert "25m" in outside_25m.json()["error"]
+
+        # Low GPS accuracy -> 403 LOW_GPS_ACCURACY
+        low_acc = client.post(
+            "/api/orgs/qr/lookup",
+            headers=u1_headers,
+            json={
+                "qr_token": pune_qr,
+                "lat": pune_org["lat"],
+                "lng": pune_org["lng"],
+                "accuracy": 120.0,
+            },
+        )
+        assert low_acc.status_code == 403
+        assert low_acc.json()["code"] == "LOW_GPS_ACCURACY"
+
+        # Inside 25m (~11m away) at Pune -> lookup succeeds with Pune metadata and verified_qr_token
+        ok_lookup = client.post(
+            "/api/orgs/qr/lookup",
+            headers=u1_headers,
+            json={
+                "qr_token": pune_qr,
+                "lat": pune_org["lat"] + 0.0001,
+                "lng": pune_org["lng"],
+                "accuracy": 12.0,
+            },
+        )
+        assert ok_lookup.status_code == 200
+        lookup_body = ok_lookup.json()
+        assert lookup_body["org_id"] == pune_org["id"]
+        assert lookup_body["radius_m"] == 25
+        verified_token = lookup_body["verified_qr_token"]
+        assert verified_token.startswith("QS1:")
+
+        # u1 joins using step-2 verified_qr_token
+        join_res = client.post(
+            "/api/queue/join",
+            headers=u1_headers,
+            json={
+                "org_id": pune_org["id"],
+                "service": "cash",
+                "lat": pune_org["lat"] + 0.0001,
+                "lng": pune_org["lng"],
+                "accuracy": 12.0,
+                "qr_token": verified_token,
+            },
+        )
+        assert join_res.status_code == 200
+
+        # Single-use step-2 verified_qr_token replay by u2 -> 403 INVALID_QR
+        replay_checkin = client.post(
+            "/api/queue/join",
+            headers=u2_headers,
+            json={
+                "org_id": pune_org["id"],
+                "service": "cash",
+                "lat": pune_org["lat"],
+                "lng": pune_org["lng"],
+                "qr_token": verified_token,
+            },
+        )
+        assert replay_checkin.status_code == 403
+        assert replay_checkin.json()["code"] == "INVALID_QR"
+
+        # u1 leaves queue and tries to replay screenshot of original entrance pune_qr -> 403 INVALID_QR
+        assert client.post("/api/queue/leave", headers=u1_headers).status_code == 200
+        replay_entrance = client.post(
+            "/api/queue/join",
+            headers=u1_headers,
+            json={
+                "org_id": pune_org["id"],
+                "service": "cash",
+                "lat": pune_org["lat"],
+                "lng": pune_org["lng"],
+                "qr_token": pune_qr,
+            },
+        )
+        assert replay_entrance.status_code == 403
+        assert replay_entrance.json()["code"] == "INVALID_QR"
+
+        # Meanwhile u2 scanning the live entrance pune_qr directly still succeeds
+        u2_ok = client.post(
+            "/api/queue/join",
+            headers=u2_headers,
+            json={
+                "org_id": pune_org["id"],
+                "service": "cash",
+                "lat": pune_org["lat"],
+                "lng": pune_org["lng"],
+                "qr_token": pune_qr,
+            },
+        )
+        assert u2_ok.status_code == 200
+
+
+def test_stale_50m_org_record_enforces_and_reports_25m_and_seed_overwrite():
+    repo = FakeRepository()
+    seed_database(repo)
+    # Simulate an older Firestore org doc carrying stale radius_m=50 and drifted coords
+    repo.upsert_org(
+        {
+            **SEED_ORG,
+            "lat": 19.076,
+            "lng": 72.8777,
+            "radius_m": 50,
+        }
+    )
+    app.dependency_overrides[get_repo] = lambda: repo
+
+    staff_headers = _auth("staff@test.com", "staff")
+    user_headers = _auth("stale-check@test.com")
+
+    with TestClient(app) as client:
+        info = client.get(
+            f"/api/orgs/{SEED_ORG['id']}/check-in-info", headers=user_headers
+        )
+        assert info.status_code == 200
+        assert info.json()["radius_m"] == 25
+
+        qr_token = client.get(
+            f"/api/orgs/{SEED_ORG['id']}/qr", headers=staff_headers
+        ).json()["qr_token"]
+
+        # ~33m away would have passed 50m, must fail 25m geofence with "25m" in error
+        out_res = client.post(
+            "/api/orgs/qr/lookup",
+            headers=user_headers,
+            json={
+                "qr_token": qr_token,
+                "lat": SEED_ORG["lat"] + 0.0003,
+                "lng": SEED_ORG["lng"],
+            },
+        )
+        assert out_res.status_code == 403
+        assert out_res.json()["code"] == "OUT_OF_RANGE"
+        assert "within 25m" in out_res.json()["error"]
+
+        # Explicit overwrite_org=True updates stale org doc back to SEED_ORG radius_m=25
+        seed_database(repo, overwrite_org=True)
+        assert repo.get_org(SEED_ORG["id"])["radius_m"] == 25

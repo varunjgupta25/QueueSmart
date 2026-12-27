@@ -78,6 +78,7 @@ class QrLookupRequest(BaseModel):
     qr_token: str = Field(..., min_length=1)
     lat: float | None = None
     lng: float | None = None
+    accuracy: float | None = None
 
 
 class BranchCounterSummary(BaseModel):
@@ -148,6 +149,7 @@ class JoinQueueRequest(BaseModel):
     service: str = Field(..., min_length=1)
     lat: float
     lng: float
+    accuracy: float | None = None
     qr_token: str
 
 

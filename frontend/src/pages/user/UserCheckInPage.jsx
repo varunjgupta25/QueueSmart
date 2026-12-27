@@ -94,7 +94,7 @@ export function UserCheckInPage() {
     effectiveStatus === 'denied' ||
     effectiveStatus === 'insecure' ||
     effectiveStatus === 'unavailable';
-  const canScan = Boolean(locationGranted && !lookingUp);
+  const canOpenScanner = !lookingUp;
 
   const steps = useMemo(() => {
     const step1Status = locationGranted
@@ -118,20 +118,33 @@ export function UserCheckInPage() {
     ];
   }, [locationGranted, locationBlocked, scannedBranch]);
 
-  const refreshScannedBranch = useCallback(async (orgId, { manual = false } = {}) => {
-    if (!orgId) return;
-    if (manual) setRefreshingBranch(true);
-    try {
-      const updated = await getOrgCheckInInfo(orgId);
-      setScannedBranch(updated);
-    } catch (err) {
+  const refreshScannedBranch = useCallback(
+    async (orgId, { manual = false } = {}) => {
+      if (!orgId) return;
       if (manual) {
-        setFlowError(getErrorMessage(err, 'Unable to refresh branch counters right now.'));
+        setRefreshingBranch(true);
+        setFlowError('');
+        setFlowErrorCode('');
       }
-    } finally {
-      if (manual) setRefreshingBranch(false);
-    }
-  }, []);
+      try {
+        const [freshFix, updated] = await Promise.all([
+          manual ? liveLocation.forceRefresh() : Promise.resolve(null),
+          getOrgCheckInInfo(orgId),
+        ]);
+        if (freshFix?.coords) {
+          setVerifiedCoords(freshFix.coords);
+        }
+        setScannedBranch(updated);
+      } catch (err) {
+        if (manual) {
+          setFlowError(getErrorMessage(err, 'Unable to refresh branch counters right now.'));
+        }
+      } finally {
+        if (manual) setRefreshingBranch(false);
+      }
+    },
+    [liveLocation]
+  );
 
   const scannedOrgId = scannedBranch?.org_id || '';
   const scannedServiceKeys = (scannedBranch?.services || [])
@@ -170,17 +183,44 @@ export function UserCheckInPage() {
   const handleLookupQr = useCallback(
     async (qrToken) => {
       const trimmed = (qrToken || '').trim();
-      if (!trimmed || !effectiveCoords || lookingUp) return;
+      if (!trimmed || lookingUp) return;
       unlockAlertAudio();
-      setLookingUp(true);
       setFlowError('');
       setFlowErrorCode('');
 
+      if (!trimmed.startsWith('QS1:')) {
+        setScannerOpen(false);
+        setManualCode('');
+        setFlowErrorCode('NON_QUEUESMART_QR');
+        setFlowError(
+          getErrorMessage(
+            { code: 'NON_QUEUESMART_QR' },
+            'Scan this QR inside QueueSmart. This code is not a valid QueueSmart entrance QR.'
+          )
+        );
+        return;
+      }
+
+      if (!effectiveCoords) {
+        setScannerOpen(false);
+        setFlowErrorCode('GPS_REQUIRED');
+        setFlowError(
+          effectiveStatus === 'denied'
+            ? 'Location permission is denied. Enable Location for QueueSmart and retry.'
+            : effectiveStatus === 'timeout'
+              ? 'GPS request timed out before check-in. Tap Retry GPS and scan again.'
+              : 'Waiting for your GPS fix before verifying the branch radius. Allow/retry location and scan again.'
+        );
+        return;
+      }
+
+      setLookingUp(true);
       try {
         const branchInfo = await lookupBranchByQr({
           qr_token: trimmed,
           lat: effectiveCoords.lat,
           lng: effectiveCoords.lng,
+          accuracy: effectiveAccuracy,
         });
         setScannerOpen(false);
         setScannedBranch(branchInfo);
@@ -199,7 +239,7 @@ export function UserCheckInPage() {
         setLookingUp(false);
       }
     },
-    [effectiveCoords, lookingUp]
+    [effectiveCoords, effectiveAccuracy, effectiveStatus, lookingUp]
   );
 
   const handleJoinService = useCallback(
@@ -217,6 +257,7 @@ export function UserCheckInPage() {
           service: serviceKey,
           lat: activeCoords.lat,
           lng: activeCoords.lng,
+          accuracy: effectiveAccuracy,
           qr_token: verifiedQrToken,
         });
         navigate('/user/token', { replace: true });
@@ -232,7 +273,7 @@ export function UserCheckInPage() {
         setJoiningService('');
       }
     },
-    [effectiveCoords, verifiedCoords, scannedBranch, verifiedQrToken, joiningService, navigate]
+    [effectiveCoords, effectiveAccuracy, verifiedCoords, scannedBranch, verifiedQrToken, joiningService, navigate]
   );
 
   const handleManualSubmit = (e) => {
@@ -424,7 +465,7 @@ export function UserCheckInPage() {
                     </div>
                   ) : (
                     <div className="w-full px-md py-sm rounded-md bg-background border border-border text-center font-body text-body-md text-muted">
-                      Allow location access above to unlock branch QR scanning.
+                      Camera scanner is ready — location will verify your 25m branch check-in radius.
                     </div>
                   )}
 
@@ -437,7 +478,7 @@ export function UserCheckInPage() {
                       Point camera at entrance QR
                     </h2>
                     <p className="font-body text-body-md text-muted mt-xs">
-                      We&apos;ll detect your branch and show live counter wait times.
+                      Scan the QueueSmart QS1 entrance code to see live counter wait times.
                     </p>
                   </div>
 
@@ -447,22 +488,28 @@ export function UserCheckInPage() {
                     message={flowError}
                     className="w-full"
                     action={
-                      flowErrorCode === 'OUT_OF_RANGE' ? (
+                      flowErrorCode === 'OUT_OF_RANGE' ||
+                      flowErrorCode === 'LOW_GPS_ACCURACY' ||
+                      flowErrorCode === 'GPS_REQUIRED' ? (
                         <button
                           type="button"
                           onClick={() => {
-                            liveLocation.retry();
+                            liveLocation.forceRefresh();
                           }}
                           className="inline-flex items-center gap-1 px-sm py-xs rounded-sm border border-border bg-background font-label text-body-md text-on-surface hover:bg-surface"
                         >
                           <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-                          <span>Recheck location</span>
+                          <span>
+                            {flowErrorCode === 'OUT_OF_RANGE' ? 'Recheck location' : 'Retry GPS'}
+                          </span>
                         </button>
-                      ) : flowErrorCode === 'INVALID_QR' || flowErrorCode === 'EXPIRED_QR' ? (
+                      ) : flowErrorCode === 'INVALID_QR' ||
+                        flowErrorCode === 'EXPIRED_QR' ||
+                        flowErrorCode === 'NON_QUEUESMART_QR' ? (
                         <button
                           type="button"
                           onClick={handleOpenScanner}
-                          disabled={!canScan}
+                          disabled={!canOpenScanner}
                           className="inline-flex items-center gap-1 px-sm py-xs rounded-sm border border-border bg-background font-label text-body-md text-on-surface hover:bg-surface disabled:opacity-50"
                         >
                           <Camera className="w-3.5 h-3.5" aria-hidden="true" />
@@ -476,7 +523,7 @@ export function UserCheckInPage() {
                     <button
                       type="button"
                       onClick={handleOpenScanner}
-                      disabled={!canScan}
+                      disabled={!canOpenScanner}
                       className="inline-flex items-center justify-center gap-xs w-full h-[48px] px-lg rounded-md bg-primary text-on-primary hover:opacity-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 transition-opacity duration-state-change disabled:bg-disabled disabled:text-on-disabled disabled:cursor-not-allowed"
                     >
                       <Camera className="w-5 h-5 shrink-0" aria-hidden="true" />
@@ -498,24 +545,24 @@ export function UserCheckInPage() {
                     className="w-full pt-md border-t border-border flex flex-col gap-xs"
                   >
                     <label htmlFor="manual-qr-code" className="font-label text-label-md text-muted">
-                      Can&apos;t scan? Enter entrance code
+                      Can&apos;t scan? Enter QueueSmart QR code
                     </label>
                     <div className="flex items-center gap-xs">
                       <input
                         id="manual-qr-code"
                         type="text"
-                        placeholder="Entrance QR code"
+                        placeholder="QS1:..."
                         value={manualCode}
                         onChange={(e) => {
                           setManualCode(e.target.value);
                           if (flowError) setFlowError('');
                         }}
-                        disabled={!canScan}
+                        disabled={!canOpenScanner}
                         className="flex-1 h-[44px] px-md rounded-md bg-surface border border-border text-body-md text-on-surface placeholder:text-muted focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none disabled:bg-background disabled:opacity-60"
                       />
                       <button
                         type="submit"
-                        disabled={!canScan}
+                        disabled={!canOpenScanner}
                         className="inline-flex items-center justify-center h-[44px] px-md rounded-md bg-surface text-primary border border-primary font-label text-label-md hover:bg-primary-soft disabled:bg-disabled disabled:text-on-disabled disabled:border-border disabled:cursor-not-allowed shrink-0"
                       >
                         {lookingUp ? 'Checking...' : 'Verify'}
@@ -561,16 +608,18 @@ export function UserCheckInPage() {
                           <Camera className="w-3.5 h-3.5" aria-hidden="true" />
                           <span>Scan Again</span>
                         </button>
-                      ) : flowErrorCode === 'OUT_OF_RANGE' ? (
+                      ) : flowErrorCode === 'OUT_OF_RANGE' || flowErrorCode === 'LOW_GPS_ACCURACY' ? (
                         <button
                           type="button"
                           onClick={() => {
-                            liveLocation.retry();
+                            liveLocation.forceRefresh();
                           }}
                           className="inline-flex items-center gap-1 px-sm py-xs rounded-sm border border-border bg-background font-label text-body-md text-on-surface hover:bg-surface"
                         >
                           <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-                          <span>Recheck location</span>
+                          <span>
+                            {flowErrorCode === 'OUT_OF_RANGE' ? 'Recheck location' : 'Retry GPS'}
+                          </span>
                         </button>
                       ) : null
                     }
