@@ -18,6 +18,12 @@ function getOriginHostname(rawUrl) {
   }
 }
 
+function isViteDevOrigin(location) {
+  const port = String(location?.port || '');
+  const host = String(location?.host || '');
+  return port === '5173' || /:5173$/.test(host);
+}
+
 export function getApiBaseUrl() {
   const configured = (
     import.meta.env?.VITE_API_BASE ||
@@ -33,6 +39,9 @@ export function getApiBaseUrl() {
     const configuredIsLoopbackOrEmpty =
       !configured || isLoopbackHost(getOriginHostname(configured));
 
+    if (configuredIsLoopbackOrEmpty && !isViteDevOrigin(window.location)) {
+      return '';
+    }
     if (pageProtocol === 'https:' && configuredIsLoopbackOrEmpty) {
       return '';
     }
@@ -64,9 +73,16 @@ export function getWsBaseUrl() {
   if (typeof window !== 'undefined' && window.location?.hostname) {
     const pageHost = window.location.hostname;
     const pageProtocol = window.location.protocol === 'https:' ? 'https:' : 'http:';
+    const wsProtocol = pageProtocol === 'https:' ? 'wss:' : 'ws:';
     const configuredIsLoopbackOrEmpty =
       !configured || isLoopbackHost(getOriginHostname(configured));
 
+    if (configuredIsLoopbackOrEmpty && !isViteDevOrigin(window.location)) {
+      const host =
+        window.location.host ||
+        (window.location.port ? `${pageHost}:${window.location.port}` : pageHost);
+      return `${wsProtocol}//${host}`;
+    }
     if (pageProtocol === 'https:' && configuredIsLoopbackOrEmpty) {
       const host =
         window.location.host ||

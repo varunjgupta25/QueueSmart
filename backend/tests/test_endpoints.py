@@ -123,3 +123,34 @@ def test_cors_allows_localhost_and_lan_hotspot_origins_only():
                 },
             )
             assert res.status_code == 400, f"Expected 400 for disallowed origin {origin}"
+
+
+def test_mount_frontend_dist_serves_spa_and_keeps_api_404(tmp_path):
+    from fastapi import FastAPI
+    from app.errors import register_exception_handlers
+    from app.main import mount_frontend_dist
+
+    dist_dir = tmp_path / "frontend_dist"
+    assets_dir = dist_dir / "assets"
+    assets_dir.mkdir(parents=True)
+    (dist_dir / "index.html").write_text("<html><body>SPA_ROOT</body></html>", encoding="utf-8")
+    (assets_dir / "app.js").write_text("console.log('ok');", encoding="utf-8")
+
+    test_app = FastAPI()
+    register_exception_handlers(test_app)
+
+    @test_app.get("/api/ping")
+    def ping():
+        return {"ok": True}
+
+    assert mount_frontend_dist(test_app, dist_dir) is True
+
+    with TestClient(test_app) as client:
+        assert client.get("/api/ping").json() == {"ok": True}
+        assert client.get("/privacy").text == "<html><body>SPA_ROOT</body></html>"
+        assert client.get("/org/entrance-qr").text == "<html><body>SPA_ROOT</body></html>"
+        assert client.get("/assets/app.js").text == "console.log('ok');"
+
+        missing_api = client.get("/api/does-not-exist")
+        assert missing_api.status_code == 404
+        assert missing_api.json()["code"] == "NOT_FOUND"

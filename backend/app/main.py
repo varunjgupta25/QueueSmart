@@ -1,14 +1,17 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
 import logging
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.config import SWEEP_INTERVAL_SECONDS, get_settings, require_jwt_secret
 from app.deps import get_repo
 from app.engine.queue_engine import expire_overdue_calls
-from app.errors import register_exception_handlers
+from app.errors import ApiError, register_exception_handlers
 from app.events import set_event_loop
 from app.routers import auth, counters, health, orgs, queue, websocket
 
@@ -95,3 +98,38 @@ app.include_router(queue.router)
 app.include_router(counters.router)
 app.include_router(health.router)
 app.include_router(websocket.router)
+
+
+def mount_frontend_dist(app_instance: FastAPI, dist_dir: Path) -> bool:
+    """Serve built Vite SPA assets and React Router fallback when `frontend_dist` exists."""
+    resolved_dist = dist_dir.resolve()
+    index_file = resolved_dist / "index.html"
+    if not resolved_dist.is_dir() or not index_file.is_file():
+        return False
+
+    assets_dir = resolved_dist / "assets"
+    if assets_dir.is_dir():
+        app_instance.mount(
+            "/assets",
+            StaticFiles(directory=str(assets_dir)),
+            name="frontend-assets",
+        )
+
+    @app_instance.get("/{full_path:path}", include_in_schema=False)
+    def serve_spa(full_path: str):
+        cleaned = full_path.lstrip("/")
+        if cleaned == "api" or cleaned.startswith("api/") or cleaned == "ws" or cleaned.startswith("ws/"):
+            raise ApiError(404, "NOT_FOUND", "Endpoint not found.")
+
+        if cleaned:
+            candidate = (resolved_dist / cleaned).resolve()
+            if candidate.is_relative_to(resolved_dist) and candidate.is_file():
+                return FileResponse(candidate)
+
+        return FileResponse(index_file)
+
+    return True
+
+
+FRONTEND_DIST_DIR = Path(__file__).resolve().parent.parent.parent / "frontend_dist"
+mount_frontend_dist(app, FRONTEND_DIST_DIR)
