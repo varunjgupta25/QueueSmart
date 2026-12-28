@@ -573,7 +573,7 @@ def test_two_branches_branch_pinned_25m_geofence_and_qs1_security(monkeypatch):
     seed_database(repo)
     pune_org = {
         "id": "org-pune-west",
-        "name": "QueueSmart Bank - Pune West Branch",
+        "name": "Demo Bank — Pune West Branch",
         "type": "bank",
         "lat": 18.5204,
         "lng": 73.8567,

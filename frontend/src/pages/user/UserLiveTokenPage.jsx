@@ -14,6 +14,7 @@ import { useAuth } from '../../auth/AuthContext';
 import { AlertBanner } from '../../components/AlertBanner';
 import { CircularProgress } from '../../components/CircularProgress';
 import { ConnectionBadge } from '../../components/ConnectionBadge';
+import { Footer } from '../../components/Footer';
 import { Navbar } from '../../components/Navbar';
 import { TokenCard } from '../../components/TokenCard';
 import { GRACE_SECONDS, USE_MOCKS } from '../../config';
@@ -539,6 +540,7 @@ export function UserLiveTokenPage() {
             </p>
           </div>
         </main>
+        <Footer compact />
       </div>
     </div>
   );

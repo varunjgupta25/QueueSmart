@@ -15,6 +15,7 @@ import { useAuth } from '../../auth/AuthContext';
 import { AlertBanner } from '../../components/AlertBanner';
 import { ConnectionBadge } from '../../components/ConnectionBadge';
 import { CounterPanel } from '../../components/CounterPanel';
+import { Footer } from '../../components/Footer';
 import { Navbar } from '../../components/Navbar';
 import { QueueList } from '../../components/QueueList';
 import { formatCounterLabel, formatTokenNumber, getServiceLabel } from '../../utils/formatters';
@@ -398,6 +399,7 @@ export function OrgCounterPage() {
           </div>
         )}
       </main>
+      <Footer />
     </div>
   );
 }

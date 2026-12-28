@@ -6,6 +6,7 @@ import { consumeSessionExpiredMessage } from '../../api/http';
 import { useAuth } from '../../auth/AuthContext';
 import { AlertBanner } from '../../components/AlertBanner';
 import { BrandMark } from '../../components/BrandMark';
+import { Footer } from '../../components/Footer';
 import { OtpInput } from '../../components/OtpInput';
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -140,8 +141,8 @@ export function OrgLoginPage() {
               Run your queue, not the crowd
             </h1>
             <p className="font-body text-body-lg text-on-primary/90 text-pretty">
-              Manage counter flow, verify branch check-ins within 50 m, and keep wait times
-              predictable for every visitor.
+              Queue management software for banks, clinics, offices, and service providers &mdash;
+              verify check-ins within 25 m and keep wait times predictable.
             </p>
           </div>
 
@@ -184,7 +185,7 @@ export function OrgLoginPage() {
                     name="email"
                     autoComplete="email"
                     inputMode="email"
-                    placeholder="priya.staff@hdfcbank.com"
+                    placeholder="staff@organization.com"
                     value={email}
                     onChange={(e) => {
                       setEmail(e.target.value);
@@ -265,6 +266,7 @@ export function OrgLoginPage() {
 
             <AlertBanner variant="info" message={infoMessage} />
             <AlertBanner variant="error" title="Staff sign-in error" message={errorMessage} />
+            <Footer compact className="bg-transparent px-0 pt-sm pb-0" />
           </div>
         </section>
       </main>

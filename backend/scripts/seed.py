@@ -12,7 +12,7 @@ from app.repo import FirestoreRepository, QueueRepository, to_iso_utc, utc_now
 
 SEED_ORG = {
     "id": "org-mumbai-main",
-    "name": "QueueSmart Bank - Mumbai Main Branch",
+    "name": "Demo Bank — Mumbai Main Branch",
     "type": "bank",
     "lat": 19.0760,
     "lng": 72.8777,

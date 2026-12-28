@@ -25,6 +25,7 @@ import { getErrorMessage } from '../../api/errorMessages';
 import { useAuth } from '../../auth/AuthContext';
 import { AlertBanner } from '../../components/AlertBanner';
 import { ConnectionBadge } from '../../components/ConnectionBadge';
+import { Footer } from '../../components/Footer';
 import { Navbar } from '../../components/Navbar';
 import { StatusBadge } from '../../components/StatusBadge';
 import {
@@ -669,7 +670,7 @@ export function OrgDashboardPage() {
                     id="new-staff-email"
                     name="staff_email"
                     type="email"
-                    placeholder="e.g. priya.staff@bank.com"
+                    placeholder="e.g. staff@organization.com"
                     value={staffEmail}
                     onChange={(e) => setStaffEmail(e.target.value)}
                     disabled={addingStaff}
@@ -785,6 +786,7 @@ export function OrgDashboardPage() {
           </>
         )}
       </main>
+      <Footer />
     </div>
   );
 }

@@ -6,6 +6,7 @@ import { getOrgQr, getOrgs } from '../../api';
 import { useAuth } from '../../auth/AuthContext';
 import { AlertBanner } from '../../components/AlertBanner';
 import { CircularProgress } from '../../components/CircularProgress';
+import { Footer } from '../../components/Footer';
 import { LiveBadge } from '../../components/LiveBadge';
 import { Navbar } from '../../components/Navbar';
 import { useWakeLock } from '../../hooks/useWakeLock';
@@ -376,6 +377,7 @@ export function OrgEntranceQrPage() {
           </p>
         </footer>
       </main>
+      {!isFullscreen && <Footer />}
     </div>
   );
 }

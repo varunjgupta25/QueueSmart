@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { Building2, Camera, CheckCircle2, MapPin, QrCode, RefreshCw, RotateCcw } from 'lucide-react';
 import {
   getMyToken,
@@ -15,6 +15,7 @@ import { AlertBanner } from '../../components/AlertBanner';
 import { CheckInSteps } from '../../components/CheckInSteps';
 import { ConnectionBadge } from '../../components/ConnectionBadge';
 import { DistanceMeter } from '../../components/DistanceMeter';
+import { Footer } from '../../components/Footer';
 import { Navbar } from '../../components/Navbar';
 import { QrScanner } from '../../components/QrScanner';
 import { ServiceCard } from '../../components/ServiceCard';
@@ -324,7 +325,7 @@ export function UserCheckInPage() {
               <p className="font-body text-body-md text-muted">
                 {scannedBranch
                   ? 'Select a service below to join its queue immediately'
-                  : 'Scan the entrance QR code at your bank branch to see open counters and wait times.'}
+                  : 'Scan the entrance QR code at the participating branch or service center to see open counters and wait times.'}
               </p>
             </div>
             {scannedBranch && (
@@ -569,6 +570,14 @@ export function UserCheckInPage() {
                       </button>
                     </div>
                   </form>
+
+                  <p className="w-full text-center font-body text-xs text-muted">
+                    Location and camera are used only to verify your 25m branch check-in. See{' '}
+                    <Link to="/privacy" className="text-primary font-label hover:underline">
+                      Privacy Policy
+                    </Link>
+                    .
+                  </p>
                 </section>
               )}
 
@@ -664,6 +673,7 @@ export function UserCheckInPage() {
             </>
           )}
         </main>
+        <Footer compact />
       </div>
     </div>
   );

@@ -5,6 +5,7 @@ import { requestOtp, verifyOtp } from '../api';
 import { getErrorMessage } from '../api/errorMessages';
 import { useAuth } from '../auth/AuthContext';
 import { AlertBanner } from '../components/AlertBanner';
+import { Footer } from '../components/Footer';
 import { OtpInput } from '../components/OtpInput';
 
 export function VerifyOtpPage() {
@@ -157,6 +158,7 @@ export function VerifyOtpPage() {
           <AlertBanner variant="error" title="Verification error" message={errorMessage} />
         </section>
       </main>
+      <Footer compact />
     </div>
   );
 }

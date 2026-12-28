@@ -1,5 +1,7 @@
 export const USE_MOCKS = import.meta.env?.VITE_USE_MOCKS !== 'false';
 export const REALTIME = import.meta.env?.VITE_REALTIME || (USE_MOCKS ? 'mock' : 'ws'); // 'mock' | 'ws'
+export const SUPPORT_EMAIL =
+  (import.meta.env?.VITE_SUPPORT_EMAIL || '').trim() || 'support@queuesmart.app';
 
 // Mirrors the backend 120s no-show grace period for called tokens
 export const GRACE_SECONDS = 120;

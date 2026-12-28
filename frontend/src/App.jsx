@@ -9,6 +9,10 @@ import { OrgLoginPage } from './pages/org/OrgLoginPage';
 import { OrgCounterPage } from './pages/org/OrgCounterPage';
 import { OrgEntranceQrPage } from './pages/org/OrgEntranceQrPage';
 import { OrgDashboardPage } from './pages/org/OrgDashboardPage';
+import { PrivacyPolicyPage } from './pages/PrivacyPolicyPage';
+import { CookiePolicyPage } from './pages/CookiePolicyPage';
+import { TermsPage } from './pages/TermsPage';
+import { StorageNoticeBanner } from './components/StorageNoticeBanner';
 
 export default function App() {
   return (
@@ -18,6 +22,9 @@ export default function App() {
           <Route path="/" element={<Navigate to="/login" replace />} />
           <Route path="/login" element={<LoginPage />} />
           <Route path="/verify" element={<VerifyOtpPage />} />
+          <Route path="/privacy" element={<PrivacyPolicyPage />} />
+          <Route path="/cookies" element={<CookiePolicyPage />} />
+          <Route path="/terms" element={<TermsPage />} />
 
           <Route
             path="/user"
@@ -96,6 +103,7 @@ export default function App() {
 
           <Route path="*" element={<Navigate to="/login" replace />} />
         </Routes>
+        <StorageNoticeBanner />
       </BrowserRouter>
     </AuthProvider>
   );
