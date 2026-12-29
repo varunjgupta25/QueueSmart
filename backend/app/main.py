@@ -13,7 +13,7 @@ from app.deps import get_repo
 from app.engine.queue_engine import expire_overdue_calls
 from app.errors import ApiError, register_exception_handlers
 from app.events import set_event_loop
-from app.routers import auth, counters, health, orgs, queue, websocket
+from app.routers import admin, auth, counters, health, orgs, queue, websocket
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +92,7 @@ app.add_middleware(
 
 register_exception_handlers(app)
 
+app.include_router(admin.router)
 app.include_router(auth.router)
 app.include_router(orgs.router)
 app.include_router(queue.router)

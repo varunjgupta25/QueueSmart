@@ -3,6 +3,7 @@ import { Link, Navigate, useNavigate } from 'react-router-dom';
 import { requestOtp } from '../api';
 import { getErrorMessage } from '../api/errorMessages';
 import { consumeSessionExpiredMessage } from '../api/http';
+import { isStaffPortalRole } from '../auth/ProtectedRoute';
 import { useAuth } from '../auth/AuthContext';
 import { AlertBanner } from '../components/AlertBanner';
 import { BrandMark } from '../components/BrandMark';
@@ -20,7 +21,7 @@ export function LoginPage() {
   const navigate = useNavigate();
 
   if (isAuthenticated) {
-    return <Navigate to={user?.role === 'staff' ? '/org' : '/user'} replace />;
+    return <Navigate to={isStaffPortalRole(user?.role) ? '/org' : '/user'} replace />;
   }
 
   const handleSubmit = async (e) => {

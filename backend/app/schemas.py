@@ -14,22 +14,58 @@ class ErrorResponse(BaseModel):
 
 class RequestOtpRequest(BaseModel):
     email: EmailStr
+    portal: Literal["user", "staff"] = "user"
 
 
 class VerifyOtpRequest(BaseModel):
     email: EmailStr
     otp: str = Field(..., min_length=1)
+    portal: Literal["user", "staff"] = "user"
 
 
 class UserResponse(BaseModel):
     email: str
-    role: Literal["user", "staff"]
+    role: Literal["user", "staff", "admin"]
     strikes: int = 0
+    org_id: str | None = None
+    is_demo: bool | None = None
 
 
 class AuthResponse(BaseModel):
     token: str
     user: UserResponse
+
+
+class PublicConfigResponse(BaseModel):
+    demo_staff_enabled: bool = False
+    demo_staff_org_id: str = "demo-branch"
+    demo_staff_email: str | None = None
+
+
+class StaffAllowlistCreateRequest(BaseModel):
+    email: EmailStr
+    role: Literal["staff", "admin"] = "staff"
+    org_id: str = Field(..., min_length=1)
+    active: bool = True
+    expires_at: str | None = None
+
+
+class StaffAllowlistPatchRequest(BaseModel):
+    active: bool | None = None
+    role: Literal["staff", "admin"] | None = None
+    org_id: str | None = None
+    expires_at: str | None = None
+
+
+class StaffAllowlistResponse(BaseModel):
+    email: str
+    role: Literal["staff", "admin"] = "staff"
+    org_id: str
+    active: bool = True
+    is_demo: bool = False
+    added_by: str
+    created_at: str
+    expires_at: str | None = None
 
 
 class OrgResponse(BaseModel):

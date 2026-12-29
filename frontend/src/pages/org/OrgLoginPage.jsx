@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
 import { Link, Navigate, useNavigate } from 'react-router-dom';
-import { requestOtp, verifyOtp } from '../../api';
+import { ShieldAlert } from 'lucide-react';
+import { demoStaffLogin, getPublicConfig, requestOtp, verifyOtp } from '../../api';
 import { getErrorMessage } from '../../api/errorMessages';
 import { consumeSessionExpiredMessage } from '../../api/http';
 import { useAuth } from '../../auth/AuthContext';
+import { isStaffPortalRole } from '../../auth/ProtectedRoute';
 import { AlertBanner } from '../../components/AlertBanner';
 import { BrandMark } from '../../components/BrandMark';
 import { Footer } from '../../components/Footer';
@@ -11,6 +13,16 @@ import { OtpInput } from '../../components/OtpInput';
 import { AuthCardSkeleton } from '../../components/Skeletons';
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function formatStaffAuthError(err, fallback) {
+  if (err?.status === 403 && !err?.code) {
+    return 'Access denied: this email is not on the admin-approved staff allowlist.';
+  }
+  if (err?.status === 403 && err?.code === 'REQUEST_FAILED') {
+    return 'Access denied: this email is not on the admin-approved staff allowlist.';
+  }
+  return getErrorMessage(err, fallback);
+}
 
 export function OrgLoginPage() {
   const { isAuthenticated, user, login } = useAuth();
@@ -20,9 +32,25 @@ export function OrgLoginPage() {
   const [seconds, setSeconds] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [resending, setResending] = useState(false);
+  const [demoLoading, setDemoLoading] = useState(false);
+  const [publicConfig, setPublicConfig] = useState(null);
   const [errorMessage, setErrorMessage] = useState('');
   const [infoMessage, setInfoMessage] = useState(() => consumeSessionExpiredMessage());
   const navigate = useNavigate();
+
+  useEffect(() => {
+    let active = true;
+    getPublicConfig()
+      .then((cfg) => {
+        if (active) setPublicConfig(cfg);
+      })
+      .catch(() => {
+        // Ignore if public config endpoint is unreachable
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (seconds <= 0) return undefined;
@@ -32,13 +60,13 @@ export function OrgLoginPage() {
     return () => clearInterval(timer);
   }, [seconds]);
 
-  if (isAuthenticated && user?.role === 'staff') {
+  if (isAuthenticated && isStaffPortalRole(user?.role)) {
     return <Navigate to="/org" replace />;
   }
 
   const handleRequestOtp = async (e) => {
     e.preventDefault();
-    if (submitting) return;
+    if (submitting || demoLoading) return;
 
     const trimmed = email.trim();
     if (!EMAIL_PATTERN.test(trimmed)) {
@@ -50,13 +78,13 @@ export function OrgLoginPage() {
     setErrorMessage('');
     setInfoMessage('');
     try {
-      await requestOtp(trimmed);
+      await requestOtp(trimmed, { portal: 'staff' });
       setEmail(trimmed);
       setOtp('');
       setSeconds(30);
       setStep('otp');
     } catch (err) {
-      setErrorMessage(getErrorMessage(err, 'Unable to send OTP. Please try again.'));
+      setErrorMessage(formatStaffAuthError(err, 'Unable to send OTP. Please try again.'));
     } finally {
       setSubmitting(false);
     }
@@ -64,7 +92,7 @@ export function OrgLoginPage() {
 
   const handleVerifyOtp = async (e) => {
     e.preventDefault();
-    if (submitting) return;
+    if (submitting || demoLoading) return;
 
     if (otp.length < 6) {
       setErrorMessage('Please enter all 6 digits from your work email.');
@@ -75,10 +103,10 @@ export function OrgLoginPage() {
     setErrorMessage('');
     setInfoMessage('');
     try {
-      const result = await verifyOtp(email, otp);
-      if (result.user.role !== 'staff') {
+      const result = await verifyOtp(email, otp, { portal: 'staff' });
+      if (!isStaffPortalRole(result.user.role)) {
         setErrorMessage(
-          'Access denied: this portal is restricted to staff accounts. Please sign in with a staff email or use the customer login.'
+          'Access denied: this email is not on the admin-approved staff allowlist.'
         );
         setOtp('');
         return;
@@ -87,7 +115,7 @@ export function OrgLoginPage() {
       login(result);
       navigate('/org', { replace: true });
     } catch (err) {
-      setErrorMessage(getErrorMessage(err, 'Invalid OTP. Please try again.'));
+      setErrorMessage(formatStaffAuthError(err, 'Invalid OTP. Please try again.'));
       setOtp('');
     } finally {
       setSubmitting(false);
@@ -95,19 +123,37 @@ export function OrgLoginPage() {
   };
 
   const handleResend = async () => {
-    if (resending || seconds > 0) return;
+    if (resending || seconds > 0 || demoLoading) return;
     setResending(true);
     setErrorMessage('');
     setInfoMessage('');
     try {
-      await requestOtp(email);
+      await requestOtp(email, { portal: 'staff' });
       setSeconds(30);
       setOtp('');
       setInfoMessage(`A new 6-digit code was sent to ${email}.`);
     } catch (err) {
-      setErrorMessage(getErrorMessage(err, 'Could not resend OTP.'));
+      setErrorMessage(formatStaffAuthError(err, 'Could not resend OTP.'));
     } finally {
       setResending(false);
+    }
+  };
+
+  const handleDemoSandboxLogin = async () => {
+    if (demoLoading || submitting) return;
+    setDemoLoading(true);
+    setErrorMessage('');
+    setInfoMessage('');
+    try {
+      const result = await demoStaffLogin();
+      login(result);
+      navigate('/org', { replace: true });
+    } catch (err) {
+      setErrorMessage(
+        formatStaffAuthError(err, 'Could not start evaluator demo sandbox right now.')
+      );
+    } finally {
+      setDemoLoading(false);
     }
   };
 
@@ -174,6 +220,10 @@ export function OrgLoginPage() {
                 {step === 'email'
                   ? 'Sign in with your staff email to receive a 6-digit verification code.'
                   : `We sent a 6-digit code to ${email}`}
+              </p>
+              <p className="inline-flex items-center gap-1.5 font-body text-xs text-muted bg-background border border-border rounded-md px-sm py-xs">
+                <ShieldAlert className="w-3.5 h-3.5 text-primary shrink-0" aria-hidden="true" />
+                <span>Staff access is restricted to admin-approved emails.</span>
               </p>
             </header>
 
@@ -272,6 +322,35 @@ export function OrgLoginPage() {
 
             <AlertBanner variant="info" message={infoMessage} />
             <AlertBanner variant="error" title="Staff sign-in error" message={errorMessage} />
+
+            {publicConfig?.demo_staff_enabled && (
+              <details className="rounded-md border border-border bg-background p-sm">
+                <summary className="cursor-pointer select-none font-label text-label-md text-on-surface">
+                  Evaluator Access
+                </summary>
+                <div className="mt-xs flex flex-col gap-xs font-body text-xs text-muted">
+                  <p>
+                    Explore the staff portal inside an isolated demo branch (
+                    <code>{publicConfig.demo_staff_org_id || 'demo-branch'}</code>). Actions stay
+                    separate from production branches and admin settings.
+                  </p>
+                  {publicConfig.demo_staff_email && (
+                    <p>
+                      Sandbox email: <code>{publicConfig.demo_staff_email}</code>
+                    </p>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleDemoSandboxLogin}
+                    disabled={demoLoading || submitting}
+                    className="mt-xs inline-flex items-center justify-center h-[38px] px-md rounded-md border border-primary text-primary bg-surface font-label text-xs hover:bg-primary-soft disabled:opacity-60"
+                  >
+                    {demoLoading ? 'Opening Demo Sandbox…' : 'Enter Demo Sandbox'}
+                  </button>
+                </div>
+              </details>
+            )}
+
             <Footer compact className="bg-transparent px-0 pt-sm pb-0" />
           </div>
         </section>

@@ -44,6 +44,9 @@ class Settings(BaseSettings):
     otp_max_requests_per_window: int = 5
     staff_emails: str = ""
     staff_email: str = ""
+    enable_demo_staff: bool = False
+    demo_staff_email: str | None = None
+    demo_staff_org_id: str = "demo-branch"
 
     model_config = SettingsConfigDict(
         env_file=ENV_FILE,

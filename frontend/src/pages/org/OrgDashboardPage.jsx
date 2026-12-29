@@ -889,11 +889,18 @@ export function OrgDashboardPage() {
                 </span>
               </div>
 
-              <form
-                onSubmit={handleAddStaff}
-                className="p-md rounded-md bg-background border border-border flex flex-wrap items-end gap-sm"
-                noValidate
-              >
+              {user?.is_demo ? (
+                <AlertBanner
+                  variant="info"
+                  title="Demo Sandbox restrictions"
+                  message="Adding or removing staff members is disabled in evaluator demo mode."
+                />
+              ) : (
+                <form
+                  onSubmit={handleAddStaff}
+                  className="p-md rounded-md bg-background border border-border flex flex-wrap items-end gap-sm"
+                  noValidate
+                >
                 <label className="flex flex-col gap-1 flex-1 min-w-[220px]" htmlFor="new-staff-email">
                   <span className="font-label text-body-md text-muted">Staff email</span>
                   <input
@@ -932,6 +939,7 @@ export function OrgDashboardPage() {
                   <span>{addingStaff ? 'Adding...' : 'Add staff'}</span>
                 </button>
               </form>
+              )}
 
               {staffList.length === 0 ? (
                 <p className="font-body text-body-md text-muted">No staff members configured.</p>
@@ -991,17 +999,21 @@ export function OrgDashboardPage() {
                               ) : (
                                 <button
                                   type="button"
-                                  disabled={isLastManager}
+                                  disabled={isLastManager || Boolean(user?.is_demo)}
                                   title={
-                                    isLastManager
-                                      ? 'Cannot remove the last remaining manager'
-                                      : `Remove ${member.email}`
+                                    user?.is_demo
+                                      ? 'Demo sandbox accounts cannot modify staff'
+                                      : isLastManager
+                                        ? 'Cannot remove the last remaining manager'
+                                        : `Remove ${member.email}`
                                   }
                                   onClick={() => setConfirmRemoveEmail(member.email)}
                                   className="inline-flex items-center gap-1 px-sm py-1 rounded-sm border border-danger/40 text-danger font-label text-body-md hover:bg-background disabled:opacity-40 disabled:border-border disabled:text-muted disabled:cursor-not-allowed"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                                  <span>{isLastManager ? 'Last manager' : 'Remove'}</span>
+                                  <span>
+                                    {user?.is_demo ? 'Sandbox' : isLastManager ? 'Last manager' : 'Remove'}
+                                  </span>
                                 </button>
                               )}
                             </td>

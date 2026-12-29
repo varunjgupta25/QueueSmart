@@ -1,6 +1,11 @@
 import { getApiBaseUrl } from '../config';
 
-const AUTH_EXEMPT_PATHS = new Set(['/api/auth/request-otp', '/api/auth/verify-otp']);
+const AUTH_EXEMPT_PATHS = new Set([
+  '/api/auth/request-otp',
+  '/api/auth/verify-otp',
+  '/api/auth/staff/verify-otp',
+  '/api/auth/demo-staff',
+]);
 const SESSION_EXPIRED_KEY = 'queuesmart_session_expired';
 const SESSION_EXPIRED_MSG = 'Session expired. Please sign in again.';
 
@@ -104,6 +109,7 @@ export async function request(path, options = {}) {
     const errObj = {
       error: data?.error || `Request failed (${response.status}).`,
       code: data?.code || 'REQUEST_FAILED',
+      status: response.status,
     };
 
     if (response.status === 429) {

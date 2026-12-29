@@ -56,7 +56,7 @@ function assertMockSessionValid() {
   }
 }
 
-export async function requestOtp(email) {
+export async function requestOtp(email, { portal = 'user' } = {}) {
   const trimmedEmail = String(email || '').trim();
 
   if (USE_MOCKS) {
@@ -69,11 +69,11 @@ export async function requestOtp(email) {
 
   return request('/api/auth/request-otp', {
     method: 'POST',
-    body: JSON.stringify({ email: trimmedEmail }),
+    body: JSON.stringify({ email: trimmedEmail, portal }),
   });
 }
 
-export async function verifyOtp(email, otp) {
+export async function verifyOtp(email, otp, { portal = 'user' } = {}) {
   const trimmedEmail = String(email || '').trim();
   const trimmedOtp = String(otp || '').trim();
 
@@ -97,7 +97,31 @@ export async function verifyOtp(email, otp) {
 
   return request('/api/auth/verify-otp', {
     method: 'POST',
-    body: JSON.stringify({ email: trimmedEmail, otp: trimmedOtp }),
+    body: JSON.stringify({ email: trimmedEmail, otp: trimmedOtp, portal }),
+  });
+}
+
+export async function getPublicConfig() {
+  if (USE_MOCKS) {
+    return {
+      demo_staff_enabled: false,
+      demo_staff_org_id: 'demo-branch',
+      demo_staff_email: null,
+    };
+  }
+  return request('/api/config/public');
+}
+
+export async function demoStaffLogin() {
+  if (USE_MOCKS) {
+    throw {
+      error: 'Demo sandbox login is only available against the live backend.',
+      code: 'DEMO_MODE_DISABLED',
+      status: 403,
+    };
+  }
+  return request('/api/auth/demo-staff', {
+    method: 'POST',
   });
 }
 

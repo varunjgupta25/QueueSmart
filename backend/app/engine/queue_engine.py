@@ -1522,3 +1522,86 @@ def complete_counter(
     _broadcast_service_state(
         repo, updated_token["org_id"], updated_token["service"], current_time
     )
+
+
+def ensure_demo_sandbox(
+    repo: QueueRepository,
+    org_id: str | None = None,
+    now: Callable[[], datetime] = utc_now,
+) -> dict[str, Any]:
+    """Idempotently ensure the isolated evaluator demo branch, services, counters, and sample token exist."""
+    target_org_id = (org_id or get_settings().demo_staff_org_id or "demo-branch").strip() or "demo-branch"
+    current_time = now()
+    now_iso = to_iso_utc(current_time)
+
+    org = repo.get_org(target_org_id)
+    if org is None:
+        org = repo.upsert_org(
+            {
+                "id": target_org_id,
+                "name": "Demo Sandbox Branch",
+                "type": "demo",
+                "lat": 19.0760,
+                "lng": 72.8777,
+                "radius_m": int(get_settings().qr_geofence_radius_meters),
+            }
+        )
+
+    existing_counters = repo.list_counters_for_org(target_org_id)
+    if not existing_counters:
+        demo_services = [
+            {
+                "id": "general-consultation",
+                "org_id": target_org_id,
+                "name": "General Consultation",
+                "prefix": "GC",
+                "avg_service_seconds": DEFAULT_SERVICE_SECONDS,
+                "active": True,
+                "created_at": now_iso,
+            },
+            {
+                "id": "document-pickup",
+                "org_id": target_org_id,
+                "name": "Document Pickup",
+                "prefix": "DOC",
+                "avg_service_seconds": DEFAULT_SERVICE_SECONDS,
+                "active": True,
+                "created_at": now_iso,
+            },
+        ]
+        for svc in demo_services:
+            repo.upsert_org_service(target_org_id, svc)
+
+        demo_slug = _slugify(target_org_id)
+        for counter in (
+            {
+                "id": f"counter-{demo_slug}-consult-1",
+                "org_id": target_org_id,
+                "service": "general-consultation",
+                "label": "Desk 1",
+                "status": "idle",
+                "active": True,
+                "current_token_id": None,
+            },
+            {
+                "id": f"counter-{demo_slug}-pickup-1",
+                "org_id": target_org_id,
+                "service": "document-pickup",
+                "label": "Desk 2",
+                "status": "idle",
+                "active": True,
+                "current_token_id": None,
+            },
+        ):
+            repo.upsert_counter(counter)
+
+    existing_tokens = repo.list_tokens_for_org(target_org_id)
+    if not existing_tokens:
+        repo.create_token_atomic(
+            user_email="evaluator-visitor@demo.queuesmart",
+            org_id=target_org_id,
+            service="general-consultation",
+            now=current_time,
+        )
+
+    return org

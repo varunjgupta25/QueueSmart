@@ -57,7 +57,15 @@ export function Navbar({
         )}
       </div>
 
-      <div className="flex items-center gap-sm shrink-0">
+      <div className="flex flex-wrap items-center gap-sm shrink-0">
+        {user?.is_demo && (
+          <span
+            role="status"
+            className="inline-flex items-center px-sm py-xs rounded-full bg-warning/15 border border-warning/40 text-warning font-label text-xs"
+          >
+            Demo Sandbox ({user.org_id || 'demo-branch'})
+          </span>
+        )}
         {user?.role && (
           <span className="inline-flex items-center px-sm py-xs rounded-full bg-primary-soft text-primary font-label text-label-md capitalize">
             {user.role}

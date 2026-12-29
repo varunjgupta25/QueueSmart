@@ -2,8 +2,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends
 
-from app.config import get_settings
-from app.deps import get_current_user, get_repo, require_staff
+from app.deps import ensure_not_demo, get_current_user, get_repo, require_org_access, require_staff
 from app.engine import queue_engine
 from app.repo import QueueRepository
 from app.schemas import (
@@ -22,20 +21,28 @@ from app.schemas import (
     StaffMemberResponse,
     TokenWaitResponse,
 )
+from app.config import get_settings
 
 router = APIRouter(prefix="/api/orgs", tags=["orgs"])
 
 
 @router.get("", response_model=list[OrgResponse])
 def list_orgs(
-    _current_user: dict[str, Any] = Depends(get_current_user),
+    current_user: dict[str, Any] = Depends(get_current_user),
     repo: QueueRepository = Depends(get_repo),
 ) -> list[OrgResponse]:
     configured_radius = float(get_settings().qr_geofence_radius_meters)
     normalized_radius = (
         int(configured_radius) if configured_radius.is_integer() else configured_radius
     )
+    if current_user.get("is_demo") and current_user.get("org_id"):
+        queue_engine.ensure_demo_sandbox(repo, org_id=current_user["org_id"])
+
     orgs = repo.list_orgs()
+    scoped_org = current_user.get("org_id")
+    if current_user.get("role") == "staff" and scoped_org:
+        orgs = [org for org in orgs if org.get("id") == scoped_org]
+
     return [
         OrgResponse(
             id=org["id"],
@@ -104,9 +111,10 @@ def list_org_service_catalog(
 def create_org_service(
     org_id: str,
     body: CreateServiceRequest,
-    _staff_user: dict[str, Any] = Depends(require_staff),
+    staff_user: dict[str, Any] = Depends(require_staff),
     repo: QueueRepository = Depends(get_repo),
 ) -> OrgServiceResponse:
+    require_org_access(org_id, staff_user)
     created = queue_engine.create_org_service(
         repo=repo,
         org_id=org_id,
@@ -122,9 +130,10 @@ def create_org_service(
 def delete_org_service(
     org_id: str,
     service_id: str,
-    _staff_user: dict[str, Any] = Depends(require_staff),
+    staff_user: dict[str, Any] = Depends(require_staff),
     repo: QueueRepository = Depends(get_repo),
 ) -> OkResponse:
+    require_org_access(org_id, staff_user)
     queue_engine.delete_org_service(repo=repo, org_id=org_id, service_id=service_id)
     return OkResponse(ok=True)
 
@@ -136,9 +145,10 @@ def delete_org_service(
 )
 def list_org_counters(
     org_id: str,
-    _staff_user: dict[str, Any] = Depends(require_staff),
+    staff_user: dict[str, Any] = Depends(require_staff),
     repo: QueueRepository = Depends(get_repo),
 ) -> list[CounterResponse]:
+    require_org_access(org_id, staff_user)
     counters = queue_engine.get_org_counters(repo, org_id)
     return [CounterResponse(**item) for item in counters]
 
@@ -152,9 +162,10 @@ def list_org_counters(
 def create_org_counter(
     org_id: str,
     body: CreateCounterRequest,
-    _staff_user: dict[str, Any] = Depends(require_staff),
+    staff_user: dict[str, Any] = Depends(require_staff),
     repo: QueueRepository = Depends(get_repo),
 ) -> CounterResponse:
+    require_org_access(org_id, staff_user)
     created = queue_engine.create_counter(
         repo=repo,
         org_id=org_id,
@@ -169,9 +180,10 @@ def create_org_counter(
 def drop_org_counter(
     org_id: str,
     counter_id: str,
-    _staff_user: dict[str, Any] = Depends(require_staff),
+    staff_user: dict[str, Any] = Depends(require_staff),
     repo: QueueRepository = Depends(get_repo),
 ) -> OkResponse:
+    require_org_access(org_id, staff_user)
     queue_engine.drop_counter(repo=repo, org_id=org_id, counter_id=counter_id)
     return OkResponse(ok=True)
 
@@ -182,6 +194,7 @@ def list_org_staff_members(
     staff_user: dict[str, Any] = Depends(require_staff),
     repo: QueueRepository = Depends(get_repo),
 ) -> list[StaffMemberResponse]:
+    require_org_access(org_id, staff_user)
     members = queue_engine.list_org_staff(
         repo=repo, org_id=org_id, caller_email=staff_user["email"]
     )
@@ -195,6 +208,8 @@ def add_org_staff_member(
     staff_user: dict[str, Any] = Depends(require_staff),
     repo: QueueRepository = Depends(get_repo),
 ) -> StaffMemberResponse:
+    require_org_access(org_id, staff_user)
+    ensure_not_demo(staff_user, "Demo sandbox accounts cannot add or modify staff.")
     created = queue_engine.add_org_staff(
         repo=repo,
         org_id=org_id,
@@ -212,6 +227,8 @@ def remove_org_staff_member(
     staff_user: dict[str, Any] = Depends(require_staff),
     repo: QueueRepository = Depends(get_repo),
 ) -> OkResponse:
+    require_org_access(org_id, staff_user)
+    ensure_not_demo(staff_user, "Demo sandbox accounts cannot remove staff members.")
     queue_engine.remove_org_staff(
         repo=repo,
         org_id=org_id,
@@ -225,9 +242,10 @@ def remove_org_staff_member(
 def list_org_queue(
     org_id: str,
     service: str | None = None,
-    _staff_user: dict[str, Any] = Depends(require_staff),
+    staff_user: dict[str, Any] = Depends(require_staff),
     repo: QueueRepository = Depends(get_repo),
 ) -> list[TokenWaitResponse]:
+    require_org_access(org_id, staff_user)
     tokens = queue_engine.get_org_queue(repo, org_id, service=service)
     return [TokenWaitResponse(**item) for item in tokens]
 
@@ -235,9 +253,10 @@ def list_org_queue(
 @router.get("/{org_id}/qr", response_model=OrgQrResponse)
 def get_org_qr(
     org_id: str,
-    _staff_user: dict[str, Any] = Depends(require_staff),
+    staff_user: dict[str, Any] = Depends(require_staff),
     repo: QueueRepository = Depends(get_repo),
 ) -> OrgQrResponse:
+    require_org_access(org_id, staff_user)
     qr_payload = queue_engine.get_org_qr(repo, org_id)
     return OrgQrResponse(**qr_payload)
 
@@ -245,8 +264,9 @@ def get_org_qr(
 @router.get("/{org_id}/stats", response_model=OrgStatsResponse)
 def get_org_stats(
     org_id: str,
-    _staff_user: dict[str, Any] = Depends(require_staff),
+    staff_user: dict[str, Any] = Depends(require_staff),
     repo: QueueRepository = Depends(get_repo),
 ) -> OrgStatsResponse:
+    require_org_access(org_id, staff_user)
     stats = queue_engine.get_org_stats(repo, org_id)
     return OrgStatsResponse(**stats)

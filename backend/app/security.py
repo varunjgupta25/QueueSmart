@@ -40,20 +40,27 @@ def create_access_token(
     secret: str | None = None,
     expires_minutes: int | None = None,
     now: datetime | None = None,
+    *,
+    org_id: str | None = None,
+    is_demo: bool = False,
 ) -> str:
-    """Issue an HS256 JWT containing email, role, and UTC exp claims."""
+    """Issue an HS256 JWT containing sub, email, role, org_id, is_demo, and UTC exp claims."""
     settings = get_settings()
     signing_key = secret if secret is not None else require_jwt_secret()
     if not signing_key.strip():
         raise RuntimeError("JWT_SECRET must be set and non-empty.")
 
+    normalized_email = email.strip().lower()
     issued_at = now or datetime.now(timezone.utc)
     ttl_minutes = (
         expires_minutes if expires_minutes is not None else settings.jwt_expire_minutes
     )
-    payload = {
-        "email": email.strip().lower(),
+    payload: dict[str, Any] = {
+        "sub": normalized_email,
+        "email": normalized_email,
         "role": role,
+        "org_id": org_id,
+        "is_demo": bool(is_demo),
         "exp": issued_at + timedelta(minutes=ttl_minutes),
     }
     return jwt.encode(payload, signing_key, algorithm=settings.jwt_algorithm)
@@ -79,7 +86,7 @@ def decode_access_token(token: str, secret: str | None = None) -> dict[str, Any]
 
     email = payload.get("email")
     role = payload.get("role")
-    if not isinstance(email, str) or not email.strip() or role not in ("user", "staff"):
+    if not isinstance(email, str) or not email.strip() or role not in ("user", "staff", "admin"):
         raise ApiError(
             status_code=401,
             code="UNAUTHORIZED",

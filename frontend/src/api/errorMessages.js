@@ -57,6 +57,15 @@ const ERROR_MESSAGES = {
     err?.error || 'A service with that name or token prefix already exists for this branch.',
   SERVICE_IN_USE: (err) =>
     err?.error || 'Drop active counters and finish waiting tokens before removing this service.',
+  STAFF_NOT_ALLOWLISTED: () =>
+    'Access denied: this email is not on the admin-approved staff allowlist.',
+  STAFF_ACCESS_INACTIVE: () =>
+    'Staff access for this email has been disabled by an admin.',
+  STAFF_ACCESS_EXPIRED: () =>
+    'Temporary staff access for this email has expired. Contact an admin to renew it.',
+  DEMO_MODE_DISABLED: () => 'Evaluator demo sandbox mode is currently disabled.',
+  FORBIDDEN: (err) =>
+    err?.error || 'Access denied: this email is not on the admin-approved staff allowlist.',
   STAFF_EXISTS: () => 'That email is already an active staff member.',
   STAFF_NOT_FOUND: () => 'Active staff member could not be found.',
   LAST_MANAGER: () => 'Cannot remove the last remaining manager.',

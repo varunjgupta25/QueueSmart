@@ -7,7 +7,7 @@ from app.errors import ApiError
 from app.mailer import send_otp
 from app.repo import QueueRepository, to_iso_utc, utc_now
 from app.security import generate_otp, hash_otp, verify_otp_hash
-from app.services.staff_auth import resolve_effective_role
+from app.services.staff_auth import resolve_staff_login
 
 
 def _normalize_email(email: str) -> str:
@@ -115,8 +115,10 @@ class OtpService:
                 message="Unable to send OTP email right now. Please try again shortly.",
             ) from exc
 
-    def verify_otp(self, email: str, otp: str) -> dict[str, Any]:
-        """Verify OTP against HMAC-SHA256 hash; lock for 1h after 3 wrong attempts."""
+    def verify_otp(
+        self, email: str, otp: str, *, strict_staff: bool = False
+    ) -> dict[str, Any]:
+        """Verify OTP against HMAC-SHA256 hash; enforce strict staff_allowlist when strict_staff=True."""
         normalized = _normalize_email(email)
         cleaned_otp = otp.strip()
         settings = get_settings()
@@ -146,16 +148,21 @@ class OtpService:
 
         if verify_otp_hash(normalized, cleaned_otp, str(otp_hash)):
             self._repo.delete_otp(normalized)
-            user = self._repo.get_or_create_user(normalized, default_role="user")
-            effective_role = resolve_effective_role(
+            access = resolve_staff_login(
                 self._repo,
                 normalized,
-                stored_user=user,
-                jwt_role=str(user.get("role", "user")),
+                strict_portal=strict_staff,
             )
-            if effective_role != user.get("role"):
-                user = self._repo.upsert_user({**user, "role": effective_role})
-            return user
+            user = self._repo.get_or_create_user(normalized, default_role="user")
+            persisted_role = "staff" if access["role"] in ("staff", "admin") else "user"
+            if user.get("role") != persisted_role:
+                user = self._repo.upsert_user({**user, "role": persisted_role})
+            return {
+                **user,
+                "role": access["role"],
+                "org_id": access.get("org_id"),
+                "is_demo": bool(access.get("is_demo", False)),
+            }
 
         attempts = int(record.get("attempts", 0)) + 1
         record["attempts"] = attempts

@@ -66,6 +66,15 @@ class QueueRepository(Protocol):
         self, org_id: str, service_doc: dict[str, Any]
     ) -> dict[str, Any]: ...
 
+    def get_staff_allowlist_entry(self, email: str) -> dict[str, Any] | None: ...
+    def list_staff_allowlist(self) -> list[dict[str, Any]]: ...
+    def upsert_staff_allowlist_entry(
+        self, entry: dict[str, Any]
+    ) -> dict[str, Any]: ...
+    def patch_staff_allowlist_entry(
+        self, email: str, updates: dict[str, Any]
+    ) -> dict[str, Any] | None: ...
+
     def list_org_staff(
         self, org_id: str, include_inactive: bool = False
     ) -> list[dict[str, Any]]: ...
@@ -134,6 +143,7 @@ class FirestoreRepository:
         self._users = client.collection("users")
         self._otps = client.collection("otps")
         self._orgs = client.collection("orgs")
+        self._staff_allowlist = client.collection("staff_allowlist")
         self._counters = client.collection("counters")
         self._tokens = client.collection("tokens")
         self._sequences = client.collection("token_sequences")
@@ -201,6 +211,45 @@ class FirestoreRepository:
     def list_staff_users(self) -> list[dict[str, Any]]:
         query = self._users.where(filter=FieldFilter("role", "==", "staff"))
         return [snap.to_dict() for snap in query.stream()]
+
+    def get_staff_allowlist_entry(self, email: str) -> dict[str, Any] | None:
+        normalized = email.strip().lower()
+        snap = self._staff_allowlist.document(normalized).get()
+        if not snap.exists:
+            return None
+        return {"email": normalized, **(snap.to_dict() or {})}
+
+    def list_staff_allowlist(self) -> list[dict[str, Any]]:
+        docs = [
+            {"email": snap.id, **(snap.to_dict() or {})}
+            for snap in self._staff_allowlist.stream()
+        ]
+        docs.sort(key=lambda item: str(item.get("email") or ""))
+        return docs
+
+    def upsert_staff_allowlist_entry(
+        self, entry: dict[str, Any]
+    ) -> dict[str, Any]:
+        normalized = str(entry["email"]).strip().lower()
+        payload = {
+            **entry,
+            "email": normalized,
+        }
+        self._staff_allowlist.document(normalized).set(payload, merge=True)
+        stored = self._staff_allowlist.document(normalized).get()
+        return {"email": normalized, **(stored.to_dict() or payload)}
+
+    def patch_staff_allowlist_entry(
+        self, email: str, updates: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        normalized = email.strip().lower()
+        ref = self._staff_allowlist.document(normalized)
+        snap = ref.get()
+        if not snap.exists:
+            return None
+        ref.set(updates, merge=True)
+        updated = ref.get()
+        return {"email": normalized, **(updated.to_dict() or {})}
 
     def _staff_col(self, org_id: str):
         return self._orgs.document(org_id).collection("staff")
@@ -954,6 +1003,7 @@ class FakeRepository:
         self.users: dict[str, dict[str, Any]] = {}
         self.otps: dict[str, dict[str, Any]] = {}
         self.orgs: dict[str, dict[str, Any]] = {}
+        self.staff_allowlist: dict[str, dict[str, Any]] = {}
         self.org_services: dict[str, dict[str, dict[str, Any]]] = {}
         self.org_staff: dict[str, dict[str, dict[str, Any]]] = {}
         self.counters: dict[str, dict[str, Any]] = {}
@@ -1058,6 +1108,45 @@ class FakeRepository:
             return [
                 deepcopy(u) for u in self.users.values() if u.get("role") == "staff"
             ]
+
+    def get_staff_allowlist_entry(self, email: str) -> dict[str, Any] | None:
+        normalized = email.strip().lower()
+        with self._lock:
+            doc = self.staff_allowlist.get(normalized)
+            return deepcopy(doc) if doc is not None else None
+
+    def list_staff_allowlist(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                deepcopy(d)
+                for _, d in sorted(self.staff_allowlist.items(), key=lambda kv: kv[0])
+            ]
+
+    def upsert_staff_allowlist_entry(
+        self, entry: dict[str, Any]
+    ) -> dict[str, Any]:
+        normalized = str(entry["email"]).strip().lower()
+        with self._lock:
+            existing = self.staff_allowlist.get(normalized, {})
+            merged = {
+                **existing,
+                **deepcopy(entry),
+                "email": normalized,
+            }
+            self.staff_allowlist[normalized] = merged
+            return deepcopy(merged)
+
+    def patch_staff_allowlist_entry(
+        self, email: str, updates: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        normalized = email.strip().lower()
+        with self._lock:
+            existing = self.staff_allowlist.get(normalized)
+            if existing is None:
+                return None
+            merged = {**existing, **deepcopy(updates), "email": normalized}
+            self.staff_allowlist[normalized] = merged
+            return deepcopy(merged)
 
     def list_org_staff(
         self, org_id: str, include_inactive: bool = False
