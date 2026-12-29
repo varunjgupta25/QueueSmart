@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     qr_grace_seconds: int = 20
     qr_max_accuracy_meters: float = 150.0
     qr_signing_secret: str | None = None
+    brevo_api_key: str | None = None
     smtp_host: str = "smtp.gmail.com"
     smtp_port: int = 587
     smtp_user: str | None = None
