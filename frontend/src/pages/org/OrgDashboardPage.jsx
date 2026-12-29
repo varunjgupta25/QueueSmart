@@ -32,6 +32,8 @@ import { Footer } from '../../components/Footer';
 import { Navbar } from '../../components/Navbar';
 import { DashboardSkeleton } from '../../components/Skeletons';
 import { StatusBadge } from '../../components/StatusBadge';
+import { SyncStatusText } from '../../components/SyncStatusText';
+import { useAutoSyncWithLocation } from '../../hooks/useAutoSyncWithLocation';
 import {
   formatEstimatedWait,
   getServiceLabel,
@@ -152,11 +154,29 @@ export function OrgDashboardPage() {
     new Set((stats?.per_counter || []).map((row) => row.service).filter(Boolean))
   ).join(',');
 
+  const handleAutoRefresh = useCallback(() => {
+    if (!selectedOrgId) return Promise.resolve();
+    return loadStats(selectedOrgId, { silent: true });
+  }, [selectedOrgId, loadStats]);
+
+  const {
+    syncNow,
+    syncing,
+    lastSyncedAt,
+    setLastSyncedAt,
+    location: syncLocation,
+  } = useAutoSyncWithLocation({
+    enabled: Boolean(selectedOrgId),
+    onRefresh: handleAutoRefresh,
+  });
+
   useEffect(() => {
     if (!selectedOrgId) return undefined;
-    loadStats(selectedOrgId);
+    loadStats(selectedOrgId).then(() => {
+      setLastSyncedAt(new Date());
+    });
     return undefined;
-  }, [selectedOrgId, loadStats]);
+  }, [selectedOrgId, loadStats, setLastSyncedAt]);
 
   useEffect(() => {
     if (!selectedOrgId) return undefined;
@@ -401,12 +421,15 @@ export function OrgDashboardPage() {
         <header className="flex flex-wrap items-center justify-between gap-md">
           <div className="flex flex-col gap-xs">
             <h1 className="font-headline text-headline-lg text-on-surface">Branch Dashboard</h1>
-            <p className="font-body text-body-md text-muted">
-              Signed in as {maskEmail(user?.email)} ·{' '}
-              {lastUpdated
-                ? `Last updated: ${lastUpdated.toLocaleTimeString()}`
-                : 'Loading metrics...'}
-            </p>
+            <div className="flex flex-wrap items-center gap-x-sm gap-y-1 font-body text-body-md text-muted">
+              <span>Signed in as {maskEmail(user?.email)}</span>
+              <span aria-hidden="true">·</span>
+              <SyncStatusText
+                lastSyncedAt={lastSyncedAt || lastUpdated}
+                syncing={syncing || refreshing}
+                location={syncLocation}
+              />
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-sm">
@@ -431,12 +454,12 @@ export function OrgDashboardPage() {
 
             <button
               type="button"
-              onClick={() => loadStats(selectedOrgId, { silent: true })}
-              disabled={refreshing || !selectedOrgId}
+              onClick={() => syncNow({ refreshData: true })}
+              disabled={syncing || refreshing || !selectedOrgId}
               className="inline-flex items-center gap-xs h-[44px] px-md rounded-md bg-surface border border-border text-on-surface font-label text-label-md hover:bg-background disabled:opacity-60"
             >
               <RefreshCw
-                className={`w-4 h-4 ${refreshing ? 'animate-spin' : ''}`}
+                className={`w-4 h-4 ${syncing || refreshing ? 'animate-spin' : ''}`}
                 aria-hidden="true"
               />
               <span>Refresh</span>

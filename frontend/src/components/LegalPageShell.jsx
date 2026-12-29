@@ -3,7 +3,12 @@ import { Link, useNavigate } from 'react-router-dom';
 import { BrandMark } from './BrandMark';
 import { Footer } from './Footer';
 
-export function LegalPageShell({ title, effectiveDate = 'December 27, 2026', children }) {
+export function LegalPageShell({
+  title,
+  effectiveDate = 'December 27, 2026',
+  subtitle = '',
+  children,
+}) {
   const navigate = useNavigate();
 
   return (
@@ -34,9 +39,13 @@ export function LegalPageShell({ title, effectiveDate = 'December 27, 2026', chi
       <main className="flex-1 w-full max-w-3xl mx-auto px-md sm:px-xl py-xl flex flex-col gap-lg">
         <div className="flex flex-col gap-xs">
           <h1 className="font-headline text-headline-lg text-on-surface">{title}</h1>
-          <p className="font-body text-body-md text-muted">
-            Effective date: <time dateTime="2026-12-27">{effectiveDate}</time>
-          </p>
+          {subtitle ? (
+            <p className="font-body text-body-md text-muted">{subtitle}</p>
+          ) : effectiveDate ? (
+            <p className="font-body text-body-md text-muted">
+              Effective date: <time dateTime="2026-12-27">{effectiveDate}</time>
+            </p>
+          ) : null}
         </div>
 
         <article className="bg-surface border border-border rounded-lg p-lg sm:p-xl shadow-sm flex flex-col gap-lg">

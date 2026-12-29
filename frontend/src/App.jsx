@@ -9,6 +9,8 @@ import { OrgLoginPage } from './pages/org/OrgLoginPage';
 import { OrgCounterPage } from './pages/org/OrgCounterPage';
 import { OrgEntranceQrPage } from './pages/org/OrgEntranceQrPage';
 import { OrgDashboardPage } from './pages/org/OrgDashboardPage';
+import { AboutPage } from './pages/AboutPage';
+import { ContactPage } from './pages/ContactPage';
 import { PrivacyPolicyPage } from './pages/PrivacyPolicyPage';
 import { CookiePolicyPage } from './pages/CookiePolicyPage';
 import { TermsPage } from './pages/TermsPage';
@@ -22,6 +24,8 @@ export default function App() {
           <Route path="/" element={<Navigate to="/login" replace />} />
           <Route path="/login" element={<LoginPage />} />
           <Route path="/verify" element={<VerifyOtpPage />} />
+          <Route path="/about" element={<AboutPage />} />
+          <Route path="/contact" element={<ContactPage />} />
           <Route path="/privacy" element={<PrivacyPolicyPage />} />
           <Route path="/cookies" element={<CookiePolicyPage />} />
           <Route path="/terms" element={<TermsPage />} />

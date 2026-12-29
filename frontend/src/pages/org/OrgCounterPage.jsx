@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { RefreshCw } from 'lucide-react';
 import {
   callNext,
   completeToken,
@@ -20,6 +21,8 @@ import { Footer } from '../../components/Footer';
 import { Navbar } from '../../components/Navbar';
 import { QueueList } from '../../components/QueueList';
 import { CounterWorkspaceSkeleton } from '../../components/Skeletons';
+import { SyncStatusText } from '../../components/SyncStatusText';
+import { useAutoSyncWithLocation } from '../../hooks/useAutoSyncWithLocation';
 import { formatCounterLabel, formatTokenNumber, getServiceLabel } from '../../utils/formatters';
 
 const COUNTER_STORAGE_KEY = 'queuesmart_staff_counter_id';
@@ -126,14 +129,34 @@ export function OrgCounterPage() {
     [showToast]
   );
 
+  const refreshCounterWorkspace = useCallback(async () => {
+    if (!selectedOrgId) return;
+    await loadCountersForOrg(selectedOrgId);
+    if (selectedService) {
+      await refreshQueueSnapshot(selectedOrgId, selectedService);
+    }
+  }, [selectedOrgId, selectedService, loadCountersForOrg, refreshQueueSnapshot]);
+
+  const {
+    syncNow,
+    syncing,
+    lastSyncedAt,
+    setLastSyncedAt,
+    location: syncLocation,
+  } = useAutoSyncWithLocation({
+    enabled: Boolean(selectedOrgId),
+    onRefresh: refreshCounterWorkspace,
+  });
+
   useEffect(() => {
     if (!selectedOrgId) return undefined;
     setLoadingQueue(true);
     loadCountersForOrg(selectedOrgId).finally(() => {
       setLoadingQueue(false);
+      setLastSyncedAt(new Date());
     });
     return undefined;
-  }, [selectedOrgId, loadCountersForOrg]);
+  }, [selectedOrgId, loadCountersForOrg, setLastSyncedAt]);
 
   const selectedCounter =
     counters.find((c) => String(c.id) === String(selectedCounterId)) || null;
@@ -360,13 +383,26 @@ export function OrgCounterPage() {
             </label>
           </div>
 
-          <div className="flex items-center gap-sm">
+          <div className="flex flex-wrap items-center gap-sm">
             {selectedCounter && (
               <span className="inline-flex items-center px-md py-xs rounded-full bg-primary-soft text-primary font-label text-label-md">
                 {formatCounterLabel(selectedCounter)} · {getServiceLabel(selectedCounter.service, serviceCatalog)}
               </span>
             )}
+            <SyncStatusText lastSyncedAt={lastSyncedAt} syncing={syncing} location={syncLocation} />
             <ConnectionBadge orgId={selectedOrgId} />
+            <button
+              type="button"
+              onClick={() => syncNow({ refreshData: true })}
+              disabled={syncing || !selectedOrgId}
+              className="inline-flex items-center gap-xs h-[40px] px-sm rounded-md bg-surface border border-border text-on-surface font-label text-label-md hover:bg-background disabled:opacity-60"
+            >
+              <RefreshCw
+                className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>Refresh</span>
+            </button>
           </div>
         </section>
 
