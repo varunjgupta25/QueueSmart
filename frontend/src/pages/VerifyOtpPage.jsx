@@ -7,6 +7,7 @@ import { useAuth } from '../auth/AuthContext';
 import { AlertBanner } from '../components/AlertBanner';
 import { Footer } from '../components/Footer';
 import { OtpInput } from '../components/OtpInput';
+import { AuthCardSkeleton } from '../components/Skeletons';
 
 export function VerifyOtpPage() {
   const { isAuthenticated, user, pendingEmail, login } = useAuth();
@@ -133,6 +134,10 @@ export function VerifyOtpPage() {
                 </span>
               </button>
             </form>
+
+            {(verifying || resending) && (
+              <AuthCardSkeleton label={verifying ? 'Signing you in…' : 'Sending new code…'} />
+            )}
 
             {/* Resend timer */}
             <div className="flex items-center justify-center gap-xs pt-xs border-t border-border">

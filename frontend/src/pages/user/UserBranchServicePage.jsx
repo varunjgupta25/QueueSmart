@@ -4,6 +4,7 @@ import { RefreshCw, Ticket } from 'lucide-react';
 import {
   getMyToken,
   getOrgs,
+  getServiceCatalog,
   getServices,
   subscribeEvents,
   subscribeQueue,
@@ -14,6 +15,7 @@ import { AlertBanner } from '../../components/AlertBanner';
 import { ConnectionBadge } from '../../components/ConnectionBadge';
 import { Navbar } from '../../components/Navbar';
 import { ServiceCard } from '../../components/ServiceCard';
+import { BranchSelectorSkeleton, ServiceListSkeleton } from '../../components/Skeletons';
 import { StatusBadge } from '../../components/StatusBadge';
 import { unlockAlertAudio } from '../../utils/alerts';
 import { formatTokenNumber } from '../../utils/formatters';
@@ -25,6 +27,7 @@ export function UserBranchServicePage() {
   const [orgs, setOrgs] = useState([]);
   const [selectedOrgId, setSelectedOrgId] = useState('');
   const [services, setServices] = useState([]);
+  const [serviceCatalog, setServiceCatalog] = useState({});
   const [activeToken, setActiveToken] = useState(null);
 
   const [loadingOrgs, setLoadingOrgs] = useState(true);
@@ -59,9 +62,20 @@ export function UserBranchServicePage() {
     let active = true;
     setLoadingServices(true);
 
-    getServices(selectedOrgId)
-      .then((list) => {
-        if (active) setServices(list);
+    Promise.all([
+      getServices(selectedOrgId),
+      getServiceCatalog(selectedOrgId).catch(() => []),
+    ])
+      .then(([list, catalog]) => {
+        if (!active) return;
+        setServices(list);
+        if (Array.isArray(catalog) && catalog.length > 0) {
+          const nextMap = {};
+          for (const item of catalog) {
+            nextMap[item.id] = item;
+          }
+          setServiceCatalog(nextMap);
+        }
       })
       .catch((err) => {
         if (active) setErrorMessage(getErrorMessage(err, 'Could not load services.'));
@@ -76,7 +90,7 @@ export function UserBranchServicePage() {
   }, [selectedOrgId]);
 
   useEffect(() => {
-    if (!selectedOrgId || !serviceKey) return undefined;
+    if (!selectedOrgId) return undefined;
     let active = true;
     let refreshTimer = null;
     const serviceNames = serviceKey.split(',').filter(Boolean);
@@ -84,9 +98,20 @@ export function UserBranchServicePage() {
     const scheduleServicesRefresh = () => {
       if (refreshTimer) clearTimeout(refreshTimer);
       refreshTimer = setTimeout(() => {
-        getServices(selectedOrgId)
-          .then((list) => {
-            if (active) setServices(list);
+        Promise.all([
+          getServices(selectedOrgId),
+          getServiceCatalog(selectedOrgId).catch(() => []),
+        ])
+          .then(([list, catalog]) => {
+            if (!active) return;
+            setServices(list);
+            if (Array.isArray(catalog) && catalog.length > 0) {
+              const nextMap = {};
+              for (const item of catalog) {
+                nextMap[item.id] = item;
+              }
+              setServiceCatalog(nextMap);
+            }
           })
           .catch(() => {
             // Keep latest known service summaries if background refresh fails
@@ -116,7 +141,11 @@ export function UserBranchServicePage() {
         if ('myToken' in evt) {
           setActiveToken(evt.myToken);
         }
-      } else if (evt.event === 'called' || evt.event === 'skipped') {
+      } else if (
+        evt.event === 'called' ||
+        evt.event === 'skipped' ||
+        evt.event === 'queue_update'
+      ) {
         scheduleServicesRefresh();
       }
     });
@@ -206,7 +235,7 @@ export function UserBranchServicePage() {
             </div>
 
             {loadingOrgs ? (
-              <div className="h-[48px] w-full rounded-md bg-surface border border-border animate-pulse" />
+              <BranchSelectorSkeleton />
             ) : orgs.length === 0 ? (
               <div className="bg-surface border border-border rounded-lg p-md text-center">
                 <p className="font-body text-body-md text-muted">No branches available right now.</p>
@@ -240,11 +269,7 @@ export function UserBranchServicePage() {
             </div>
 
             {loadingOrgs || loadingServices ? (
-              <div className="flex flex-col gap-sm">
-                <div className="h-32 rounded-lg bg-surface border border-border animate-pulse" />
-                <div className="h-32 rounded-lg bg-surface border border-border animate-pulse" />
-                <div className="h-32 rounded-lg bg-surface border border-border animate-pulse" />
-              </div>
+              <ServiceListSkeleton count={3} />
             ) : services.length === 0 ? (
               <div className="bg-surface border border-border rounded-lg p-lg text-center">
                 <p className="font-title text-title-md text-on-surface">No services available</p>
@@ -258,6 +283,8 @@ export function UserBranchServicePage() {
                   <ServiceCard
                     key={svc.service}
                     service={svc.service}
+                    label={serviceCatalog[svc.service]?.name}
+                    prefix={serviceCatalog[svc.service]?.prefix}
                     waiting={svc.waiting}
                     etaMinutes={svc.eta_minutes}
                     onSelect={handleSelectService}

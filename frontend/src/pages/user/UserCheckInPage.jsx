@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { Building2, Camera, CheckCircle2, MapPin, QrCode, RefreshCw, RotateCcw } from 'lucide-react';
+import { Building2, Camera, CheckCircle2, MapPin, RefreshCw, RotateCcw } from 'lucide-react';
 import {
   getMyToken,
   getOrgCheckInInfo,
@@ -19,6 +19,7 @@ import { Footer } from '../../components/Footer';
 import { Navbar } from '../../components/Navbar';
 import { QrScanner } from '../../components/QrScanner';
 import { ServiceCard } from '../../components/ServiceCard';
+import { CheckInCardSkeleton, ServiceListSkeleton } from '../../components/Skeletons';
 import { useLocation } from '../../hooks/useLocation';
 import { unlockAlertAudio } from '../../utils/alerts';
 import { evaluateGeofence } from '../../utils/geo';
@@ -231,8 +232,8 @@ export function UserCheckInPage() {
       } catch (err) {
         const code = err?.code || '';
         setFlowErrorCode(code);
+        setScannerOpen(false);
         if (code === 'INVALID_QR' || code === 'EXPIRED_QR') {
-          setScannerOpen(false);
           setManualCode('');
         }
         setFlowError(getErrorMessage(err, 'Could not verify entrance QR. Try scanning again.'));
@@ -288,12 +289,17 @@ export function UserCheckInPage() {
     handleLookupQr(trimmed);
   };
 
-  const handleOpenScanner = () => {
+  const handleOpenScanner = useCallback(() => {
+    if (lookingUp) return;
     unlockAlertAudio();
     setFlowError('');
     setFlowErrorCode('');
     setScannerOpen(true);
-  };
+  }, [lookingUp]);
+
+  const handleCloseScanner = useCallback(() => {
+    setScannerOpen(false);
+  }, []);
 
   const handleResetToScanner = (openCamera = false) => {
     unlockAlertAudio();
@@ -313,7 +319,7 @@ export function UserCheckInPage() {
 
   return (
     <div className="min-h-screen bg-background text-on-surface font-body">
-      <div className="min-h-screen w-full max-w-[390px] mx-auto flex flex-col">
+      <div className="min-h-screen w-full max-w-[420px] mx-auto flex flex-col">
         <Navbar user={user} onLogout={handleLogout} subtitle="QueueSmart" />
 
         <main className="flex-1 px-md py-lg flex flex-col gap-md pb-2xl">
@@ -357,10 +363,7 @@ export function UserCheckInPage() {
           </header>
 
           {checkingExistingToken ? (
-            <div className="flex flex-col gap-md">
-              <div className="h-24 rounded-lg bg-surface border border-border animate-pulse" />
-              <div className="h-56 rounded-lg bg-surface border border-border animate-pulse" />
-            </div>
+            <CheckInCardSkeleton />
           ) : (
             <>
               <CheckInSteps steps={steps} />
@@ -455,14 +458,37 @@ export function UserCheckInPage() {
                   className="bg-surface border border-border rounded-lg p-lg shadow-sm flex flex-col items-center gap-md"
                 >
                   {locationGranted ? (
-                    <div className="w-full flex items-center justify-between gap-sm px-md py-sm rounded-md bg-success-soft border border-success/20">
-                      <div className="flex items-center gap-xs text-success">
-                        <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-                        <span className="font-label text-label-md">Location ready</span>
+                    <div className="w-full flex flex-col gap-1.5">
+                      <div className="w-full flex items-center justify-between gap-sm px-md py-sm rounded-md bg-success-soft border border-success/20">
+                        <div className="flex items-center gap-xs text-success min-w-0">
+                          <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                          <span className="font-label text-label-md truncate">
+                            Location ready · 25m check-in radius
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-xs shrink-0">
+                          <span className="font-body text-body-md text-muted tabular-nums">
+                            {effectiveAccuracy ? `±${Math.round(effectiveAccuracy)}m` : 'GPS ready'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              unlockAlertAudio();
+                              liveLocation.forceRefresh();
+                            }}
+                            aria-label="Refresh GPS location"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-sm border border-success/30 bg-surface font-label text-xs text-on-surface hover:bg-background"
+                          >
+                            <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                            <span>Refresh GPS</span>
+                          </button>
+                        </div>
                       </div>
-                      <span className="font-body text-body-md text-muted tabular-nums">
-                        {effectiveAccuracy ? `±${Math.round(effectiveAccuracy)}m GPS` : 'GPS ready'}
-                      </span>
+                      {effectiveAccuracy != null && effectiveAccuracy > 50 && (
+                        <p className="font-body text-xs text-warning px-xs">
+                          GPS accuracy is low (±{Math.round(effectiveAccuracy)}m). Step near an entrance or window and tap Refresh GPS for a tighter fix.
+                        </p>
+                      )}
                     </div>
                   ) : (
                     <div className="w-full px-md py-sm rounded-md bg-background border border-border text-center font-body text-body-md text-muted">
@@ -470,16 +496,12 @@ export function UserCheckInPage() {
                     </div>
                   )}
 
-                  <div className="w-16 h-16 rounded-full bg-primary-soft text-primary flex items-center justify-center">
-                    <QrCode className="w-8 h-8" aria-hidden="true" />
-                  </div>
-
                   <div className="text-center">
                     <h2 className="font-title text-title-md text-on-surface">
-                      Point camera at entrance QR
+                      Scan branch entrance QR
                     </h2>
                     <p className="font-body text-body-md text-muted mt-xs">
-                      Scan the QueueSmart QS1 entrance code to see live counter wait times.
+                      Scan the QueueSmart QS1 code at the entrance to check live counters within 25m.
                     </p>
                   </div>
 
@@ -520,25 +542,14 @@ export function UserCheckInPage() {
                     }
                   />
 
-                  {!scannerOpen ? (
-                    <button
-                      type="button"
-                      onClick={handleOpenScanner}
-                      disabled={!canOpenScanner}
-                      className="inline-flex items-center justify-center gap-xs w-full h-[48px] px-lg rounded-md bg-primary text-on-primary hover:opacity-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 transition-opacity duration-state-change disabled:bg-disabled disabled:text-on-disabled disabled:cursor-not-allowed"
-                    >
-                      <Camera className="w-5 h-5 shrink-0" aria-hidden="true" />
-                      <span className="font-label text-label-lg">
-                        {lookingUp ? 'Verifying QR...' : 'Scan entrance QR'}
-                      </span>
-                    </button>
-                  ) : (
-                    <QrScanner
-                      active={scannerOpen && !lookingUp}
-                      onScan={(code) => handleLookupQr(code)}
-                      onClose={() => setScannerOpen(false)}
-                    />
-                  )}
+                  <QrScanner
+                    active={scannerOpen}
+                    loading={lookingUp}
+                    disabled={!canOpenScanner}
+                    onStart={handleOpenScanner}
+                    onScan={handleLookupQr}
+                    onClose={handleCloseScanner}
+                  />
 
                   {/* Manual-code fallback */}
                   <form
@@ -638,7 +649,9 @@ export function UserCheckInPage() {
                     <h2 className="font-title text-title-md text-on-surface">
                       Available Services &amp; Counters
                     </h2>
-                    {(scannedBranch.services || []).length === 0 ? (
+                    {refreshingBranch ? (
+                      <ServiceListSkeleton count={(scannedBranch.services || []).length || 3} />
+                    ) : (scannedBranch.services || []).length === 0 ? (
                       <div className="bg-surface border border-border rounded-lg p-md text-center font-body text-body-md text-muted">
                         No services configured for this branch right now.
                       </div>
@@ -655,6 +668,7 @@ export function UserCheckInPage() {
                           <ServiceCard
                             service={svc.service}
                             label={svc.label}
+                            prefix={svc.prefix}
                             waiting={svc.waiting}
                             estimatedWaitSeconds={svc.estimated_wait_seconds}
                             estimatedWaitMinutes={svc.estimated_wait_minutes}

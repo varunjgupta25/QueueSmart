@@ -16,6 +16,7 @@ import { CircularProgress } from '../../components/CircularProgress';
 import { ConnectionBadge } from '../../components/ConnectionBadge';
 import { Footer } from '../../components/Footer';
 import { Navbar } from '../../components/Navbar';
+import { LiveTokenSkeleton } from '../../components/Skeletons';
 import { TokenCard } from '../../components/TokenCard';
 import { GRACE_SECONDS, USE_MOCKS } from '../../config';
 import { useWakeLock } from '../../hooks/useWakeLock';
@@ -296,9 +297,9 @@ export function UserLiveTokenPage() {
         <div className="min-h-screen w-full max-w-[390px] mx-auto flex flex-col">
           <Navbar user={user} onLogout={handleLogout} subtitle="QueueSmart" />
           <main className="flex-1 px-md py-lg flex flex-col gap-md">
-            <div className="h-80 rounded-lg bg-surface border border-border animate-pulse" />
-            <div className="h-16 rounded-lg bg-surface border border-border animate-pulse" />
+            <LiveTokenSkeleton />
           </main>
+          <Footer compact />
         </div>
       </div>
     );

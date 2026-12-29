@@ -4,6 +4,7 @@ import {
   getServiceLabel,
 } from '../utils/formatters';
 import { LiveBadge } from './LiveBadge';
+import { QueueListSkeleton } from './Skeletons';
 import { StatusBadge } from './StatusBadge';
 
 export function QueueList({ tokens = [], service, loading = false }) {
@@ -28,10 +29,8 @@ export function QueueList({ tokens = [], service, loading = false }) {
       </header>
 
       {loading ? (
-        <div className="p-lg flex flex-col gap-sm">
-          <div className="h-12 rounded-md bg-background animate-pulse" />
-          <div className="h-12 rounded-md bg-background animate-pulse" />
-          <div className="h-12 rounded-md bg-background animate-pulse" />
+        <div className="p-lg">
+          <QueueListSkeleton rows={3} />
         </div>
       ) : waitingTokens.length === 0 ? (
         <div className="p-xl text-center">

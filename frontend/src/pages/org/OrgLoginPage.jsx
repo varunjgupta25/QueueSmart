@@ -8,6 +8,7 @@ import { AlertBanner } from '../../components/AlertBanner';
 import { BrandMark } from '../../components/BrandMark';
 import { Footer } from '../../components/Footer';
 import { OtpInput } from '../../components/OtpInput';
+import { AuthCardSkeleton } from '../../components/Skeletons';
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -206,6 +207,7 @@ export function OrgLoginPage() {
                     {submitting ? 'Sending OTP...' : 'Send OTP'}
                   </span>
                 </button>
+                {submitting && <AuthCardSkeleton label="Sending work email code…" />}
               </form>
             ) : (
               <form className="flex flex-col gap-md" onSubmit={handleVerifyOtp}>
@@ -243,6 +245,10 @@ export function OrgLoginPage() {
                     {submitting ? 'Verifying...' : 'Verify'}
                   </span>
                 </button>
+
+                {(submitting || resending) && (
+                  <AuthCardSkeleton label={submitting ? 'Verifying staff access…' : 'Sending new code…'} />
+                )}
 
                 <div className="flex items-center justify-center gap-xs pt-xs border-t border-border">
                   <span className="font-body text-body-md text-muted">Didn&apos;t get it?</span>

@@ -53,7 +53,7 @@ SEED_STAFF_USER = {
 def seed_database(
     repo: QueueRepository, overwrite_org: bool = False
 ) -> dict[str, object]:
-    """Idempotently seed 1 Mumbai bank org, 3 counters, and 1 staff user."""
+    """Idempotently seed 1 sample demo branch (supports banks, clinics, offices, etc.), 3 default counters, and 1 staff user."""
     existing_org = repo.get_org(SEED_ORG["id"])
     if existing_org is None or overwrite_org:
         org = repo.upsert_org(SEED_ORG)

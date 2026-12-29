@@ -7,6 +7,7 @@ import { useAuth } from '../auth/AuthContext';
 import { AlertBanner } from '../components/AlertBanner';
 import { BrandMark } from '../components/BrandMark';
 import { Footer } from '../components/Footer';
+import { AuthCardSkeleton } from '../components/Skeletons';
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -105,6 +106,8 @@ export function LoginPage() {
                   </span>
                 </button>
               </form>
+
+              {submitting && <AuthCardSkeleton label="Sending verification code…" />}
 
               <AlertBanner variant="error" title="Could not send OTP" message={errorMessage} />
 

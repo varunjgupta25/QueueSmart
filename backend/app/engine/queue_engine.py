@@ -151,12 +151,14 @@ def compute_eta_minutes(
     people_ahead: int,
     recent_durations: list[float],
     active_counters: int,
+    fallback_seconds: float = DEFAULT_SERVICE_SECONDS,
 ) -> int:
     """Compute ceiling ETA in minutes using rolling-average service duration and active counters."""
     return estimate_wait(
         ahead_count=people_ahead,
         durations=recent_durations,
         active_counters=active_counters,
+        fallback_seconds=fallback_seconds,
     )["estimated_wait_minutes"]
 
 
@@ -189,6 +191,7 @@ def build_token_response(
     counters: list[dict[str, Any]],
     service_stats: dict[str, Any] | None,
     include_wait_metrics: bool = False,
+    fallback_seconds: float = DEFAULT_SERVICE_SECONDS,
 ) -> dict[str, Any]:
     """Build the API contract Token object with live position and rolling-average wait."""
     status = token["status"]
@@ -202,7 +205,9 @@ def build_token_response(
         wait = {
             "estimated_wait_seconds": 0,
             "estimated_wait_minutes": 0,
-            "avg_service_seconds": compute_avg_service_seconds(recent),
+            "avg_service_seconds": compute_avg_service_seconds(
+                recent, fallback_seconds=fallback_seconds
+            ),
         }
     else:
         waiting_ahead = sum(
@@ -224,6 +229,7 @@ def build_token_response(
             ahead_count=people_ahead,
             durations=recent,
             active_counters=active_counters,
+            fallback_seconds=fallback_seconds,
         )
 
     payload = {
@@ -257,11 +263,19 @@ def _broadcast_service_state(
         key=lambda t: int(t.get("number", 0)),
     )
     counters = repo.list_counters_for_org(org_id)
+    _, service_map = _resolve_active_services(repo, org_id, counters)
+    fallback_sec = _service_fallback_seconds(service_map, service)
     stats = repo.get_service_stats(org_id, service)
 
     token_responses: list[dict[str, Any]] = []
     for tok in active_tokens:
-        resp = build_token_response(tok, active_tokens, counters, stats)
+        resp = build_token_response(
+            tok,
+            active_tokens,
+            counters,
+            stats,
+            fallback_seconds=fallback_sec,
+        )
         token_responses.append(resp)
 
         if (
@@ -335,6 +349,85 @@ def expire_overdue_calls(
     return expired_tokens
 
 
+def _format_default_service_name(service_id: str) -> str:
+    return _SERVICE_LABELS.get(service_id, service_id.replace("-", " ").title())
+
+
+def _resolve_active_services(
+    repo: QueueRepository,
+    org_id: str,
+    counters: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Combine persisted org services and active counter services without duplicates."""
+    all_counters = counters if counters is not None else repo.list_counters_for_org(org_id)
+    active_counters_list = [c for c in all_counters if _is_counter_active(c)]
+
+    persisted_all = repo.list_org_services(org_id, include_inactive=True)
+    persisted_by_id = {
+        str(doc.get("id") or "").strip().lower(): doc
+        for doc in persisted_all
+        if doc.get("id")
+    }
+
+    ordered: list[dict[str, Any]] = []
+    by_id: dict[str, dict[str, Any]] = {}
+
+    # Preserve active counter discovery order first (e.g., seeded cash/loan/kyc).
+    for counter in active_counters_list:
+        svc_id = str(counter.get("service") or "").strip().lower()
+        if not svc_id or svc_id in by_id:
+            continue
+        persisted = persisted_by_id.get(svc_id)
+        entry = {
+            "id": svc_id,
+            "org_id": org_id,
+            "name": str((persisted or {}).get("name") or _format_default_service_name(svc_id)),
+            "prefix": (persisted or {}).get("prefix"),
+            "avg_service_seconds": int(
+                (persisted or {}).get("avg_service_seconds") or DEFAULT_SERVICE_SECONDS
+            ),
+            "active": True,
+            "created_at": (persisted or {}).get("created_at"),
+        }
+        ordered.append(entry)
+        by_id[svc_id] = entry
+
+    # Append any persisted active custom services that do not yet have counters.
+    remaining_persisted = sorted(
+        (
+            doc
+            for doc in persisted_all
+            if doc.get("active", True) is not False
+            and str(doc.get("id") or "").strip().lower() not in by_id
+        ),
+        key=lambda d: (str(d.get("created_at") or ""), str(d.get("id") or "")),
+    )
+    for doc in remaining_persisted:
+        svc_id = str(doc["id"]).strip().lower()
+        entry = {
+            "id": svc_id,
+            "org_id": org_id,
+            "name": str(doc.get("name") or _format_default_service_name(svc_id)),
+            "prefix": doc.get("prefix"),
+            "avg_service_seconds": int(doc.get("avg_service_seconds") or DEFAULT_SERVICE_SECONDS),
+            "active": True,
+            "created_at": doc.get("created_at"),
+        }
+        ordered.append(entry)
+        by_id[svc_id] = entry
+
+    return ordered, by_id
+
+
+def _service_fallback_seconds(
+    service_map: dict[str, dict[str, Any]], service_id: str
+) -> int:
+    cfg = service_map.get(service_id)
+    if cfg and cfg.get("avg_service_seconds"):
+        return int(cfg["avg_service_seconds"])
+    return int(DEFAULT_SERVICE_SECONDS)
+
+
 def get_org_services(
     repo: QueueRepository,
     org_id: str,
@@ -349,15 +442,11 @@ def get_org_services(
     expire_overdue_calls(repo, lambda: current_time)
 
     counters = repo.list_counters_for_org(org_id)
-    active_counters_list = [c for c in counters if _is_counter_active(c)]
-    services: list[str] = []
-    for counter in active_counters_list:
-        service_name = counter.get("service")
-        if service_name and service_name not in services:
-            services.append(service_name)
+    ordered_services, service_map = _resolve_active_services(repo, org_id, counters)
 
     summaries: list[dict[str, Any]] = []
-    for service_name in services:
+    for svc_cfg in ordered_services:
+        service_name = svc_cfg["id"]
         active_tokens = repo.list_today_active_tokens(org_id, service_name, current_time)
         waiting = sum(1 for token in active_tokens if token.get("status") == "waiting")
         # A new joiner sits behind all currently active tokens (waiting | called | serving).
@@ -365,7 +454,12 @@ def get_org_services(
         stats = repo.get_service_stats(org_id, service_name)
         recent = list((stats or {}).get("recent_durations") or [])
         active_counters = _active_counter_count(counters, service_name)
-        eta_minutes = compute_eta_minutes(people_ahead, recent, active_counters)
+        eta_minutes = compute_eta_minutes(
+            people_ahead,
+            recent,
+            active_counters,
+            fallback_seconds=_service_fallback_seconds(service_map, service_name),
+        )
         summaries.append(
             {
                 "service": service_name,
@@ -374,6 +468,214 @@ def get_org_services(
             }
         )
     return summaries
+
+
+def list_org_service_catalog(
+    repo: QueueRepository,
+    org_id: str,
+    now: Callable[[], datetime] = utc_now,
+) -> list[dict[str, Any]]:
+    """Return full service metadata for all active services in `org_id`."""
+    org = repo.get_org(org_id)
+    if org is None:
+        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+
+    current_time = now()
+    counters = repo.list_counters_for_org(org_id)
+    active_counters_list = [c for c in counters if _is_counter_active(c)]
+    ordered_services, _ = _resolve_active_services(repo, org_id, counters)
+
+    catalog: list[dict[str, Any]] = []
+    for svc_cfg in ordered_services:
+        svc_id = svc_cfg["id"]
+        active_tokens = repo.list_today_active_tokens(org_id, svc_id, current_time)
+        waiting = sum(1 for tok in active_tokens if tok.get("status") == "waiting")
+        counter_count = sum(1 for c in active_counters_list if c.get("service") == svc_id)
+        catalog.append(
+            {
+                **svc_cfg,
+                "active_counters": counter_count,
+                "waiting": waiting,
+            }
+        )
+    return catalog
+
+
+def create_org_service(
+    repo: QueueRepository,
+    org_id: str,
+    name: str,
+    prefix: str | None = None,
+    code: str | None = None,
+    avg_service_seconds: int | None = None,
+    now: Callable[[], datetime] = utc_now,
+) -> dict[str, Any]:
+    """Create a custom queue service for `org_id` and prevent duplicate names/codes."""
+    org = repo.get_org(org_id)
+    if org is None:
+        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+
+    clean_name = name.strip() if isinstance(name, str) else ""
+    if not clean_name or not re.search(r"[a-zA-Z0-9]", clean_name):
+        raise ApiError(
+            400,
+            "INVALID_SERVICE",
+            "Service name must contain letters or numbers and cannot be blank.",
+        )
+
+    service_id = _slugify(clean_name)
+
+    raw_prefix = (
+        prefix
+        if isinstance(prefix, str) and prefix.strip()
+        else (code if isinstance(code, str) and code.strip() else None)
+    )
+    clean_prefix: str | None = None
+    if raw_prefix is not None:
+        candidate = raw_prefix.strip().upper()
+        if not re.fullmatch(r"[A-Z0-9_-]{1,12}", candidate):
+            raise ApiError(
+                400,
+                "INVALID_SERVICE",
+                "Token prefix must be 1-12 letters, numbers, hyphens, or underscores.",
+            )
+        clean_prefix = candidate
+
+    resolved_avg = (
+        int(DEFAULT_SERVICE_SECONDS)
+        if avg_service_seconds is None
+        else int(avg_service_seconds)
+    )
+    if resolved_avg < 15 or resolved_avg > 3600:
+        raise ApiError(
+            400,
+            "INVALID_SERVICE",
+            "Average service time must be between 15 and 3600 seconds.",
+        )
+
+    current_time = now()
+    counters = repo.list_counters_for_org(org_id)
+    ordered_active, _ = _resolve_active_services(repo, org_id, counters)
+
+    for existing in ordered_active:
+        existing_id = str(existing["id"]).strip().lower()
+        existing_name = str(existing["name"]).strip().lower()
+        existing_prefix = str(existing.get("prefix") or "").strip().upper()
+        if existing_id == service_id or existing_name == clean_name.lower():
+            raise ApiError(
+                409,
+                "SERVICE_EXISTS",
+                f"Service '{clean_name}' already exists for this branch.",
+            )
+        if clean_prefix and (
+            existing_prefix == clean_prefix or existing_id == clean_prefix.lower()
+        ):
+            raise ApiError(
+                409,
+                "SERVICE_EXISTS",
+                f"Token prefix '{clean_prefix}' is already used by another service.",
+            )
+
+    doc = {
+        "id": service_id,
+        "org_id": org_id,
+        "name": clean_name,
+        "prefix": clean_prefix,
+        "avg_service_seconds": resolved_avg,
+        "active": True,
+        "created_at": to_iso_utc(current_time),
+    }
+    saved = repo.upsert_org_service(org_id, doc)
+    active_tokens = repo.list_today_active_tokens(org_id, service_id, current_time)
+    waiting = sum(1 for tok in active_tokens if tok.get("status") == "waiting")
+    active_cnt = sum(
+        1 for c in counters if _is_counter_active(c) and c.get("service") == service_id
+    )
+    notify(
+        {
+            "event": "queue_update",
+            "org_id": org_id,
+            "service": service_id,
+            "tokens": [],
+        }
+    )
+    return {
+        **saved,
+        "active_counters": active_cnt,
+        "waiting": waiting,
+    }
+
+
+def delete_org_service(
+    repo: QueueRepository,
+    org_id: str,
+    service_id: str,
+    now: Callable[[], datetime] = utc_now,
+) -> dict[str, Any]:
+    """Soft-disable an active service unless active counters or active tokens still reference it."""
+    org = repo.get_org(org_id)
+    if org is None:
+        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+
+    raw_key = service_id.strip().lower()
+    slug_key = _slugify(service_id) if service_id.strip() else ""
+    current_time = now()
+    counters = repo.list_counters_for_org(org_id)
+    _, service_map = _resolve_active_services(repo, org_id, counters)
+
+    target_id = (
+        raw_key
+        if raw_key in service_map
+        else (slug_key if slug_key in service_map else None)
+    )
+    if not target_id:
+        raise ApiError(
+            404,
+            "SERVICE_NOT_FOUND",
+            f"Service '{service_id}' was not found or is already removed.",
+        )
+
+    active_counters = [
+        c for c in counters if _is_counter_active(c) and c.get("service") == target_id
+    ]
+    if active_counters:
+        raise ApiError(
+            409,
+            "SERVICE_IN_USE",
+            f"Drop active counters for '{service_map[target_id]['name']}' before removing the service.",
+        )
+
+    active_tokens = repo.list_today_active_tokens(org_id, target_id, current_time)
+    if active_tokens:
+        raise ApiError(
+            409,
+            "SERVICE_IN_USE",
+            f"Complete or skip waiting/active tokens for '{service_map[target_id]['name']}' before removing it.",
+        )
+
+    svc_cfg = service_map[target_id]
+    repo.upsert_org_service(
+        org_id,
+        {
+            "id": target_id,
+            "org_id": org_id,
+            "name": svc_cfg["name"],
+            "prefix": svc_cfg.get("prefix"),
+            "avg_service_seconds": svc_cfg["avg_service_seconds"],
+            "active": False,
+            "created_at": svc_cfg.get("created_at") or to_iso_utc(current_time),
+            "deactivated_at": to_iso_utc(current_time),
+        },
+    )
+    notify(
+        {
+            "event": "queue_update",
+            "org_id": org_id,
+            "service": target_id,
+            "tokens": [],
+        }
+    )
+    return {"ok": True}
 
 
 def get_org_counters(
@@ -438,6 +740,33 @@ def create_counter(
         resolved_id = f"{prefix}{seq}"
 
     current_time = now()
+    persisted_services = {
+        str(doc.get("id") or "").strip().lower(): doc
+        for doc in repo.list_org_services(org_id, include_inactive=True)
+        if doc.get("id")
+    }
+    existing_svc = persisted_services.get(cleaned_service)
+    if existing_svc is None or existing_svc.get("active", True) is False:
+        repo.upsert_org_service(
+            org_id,
+            {
+                "id": cleaned_service,
+                "org_id": org_id,
+                "name": str(
+                    (existing_svc or {}).get("name")
+                    or _format_default_service_name(cleaned_service)
+                ),
+                "prefix": (existing_svc or {}).get("prefix"),
+                "avg_service_seconds": int(
+                    (existing_svc or {}).get("avg_service_seconds")
+                    or DEFAULT_SERVICE_SECONDS
+                ),
+                "active": True,
+                "created_at": str(
+                    (existing_svc or {}).get("created_at") or to_iso_utc(current_time)
+                ),
+            },
+        )
     created = repo.create_counter_atomic(
         org_id=org_id,
         counter_id=resolved_id,
@@ -617,6 +946,7 @@ def get_org_check_in_info(
     expire_overdue_calls(repo, lambda: current_time)
 
     counters = [c for c in repo.list_counters_for_org(org_id) if _is_counter_active(c)]
+    _, service_map = _resolve_active_services(repo, org_id, counters)
     counters_by_service: dict[str, list[dict[str, Any]]] = {}
     for counter in sorted(counters, key=lambda item: str(item.get("id", ""))):
         svc = str(counter.get("service") or "")
@@ -637,15 +967,18 @@ def get_org_check_in_info(
         people_ahead = len(active_tokens)
         stats = repo.get_service_stats(org_id, svc)
         recent = list((stats or {}).get("recent_durations") or [])
+        svc_cfg = service_map.get(svc)
         wait_info = estimate_wait(
             ahead_count=people_ahead,
             durations=recent,
             active_counters=max(1, len(svc_counters)),
+            fallback_seconds=_service_fallback_seconds(service_map, svc),
         )
         services.append(
             {
                 "service": svc,
-                "label": _SERVICE_LABELS.get(svc, svc.replace("-", " ").title()),
+                "label": str((svc_cfg or {}).get("name") or _format_default_service_name(svc)),
+                "prefix": (svc_cfg or {}).get("prefix"),
                 "waiting": waiting,
                 "counters": svc_counters,
                 "estimated_wait_seconds": wait_info["estimated_wait_seconds"],
@@ -747,6 +1080,7 @@ def get_org_queue(
     expire_overdue_calls(repo, lambda: current_time)
 
     counters = repo.list_counters_for_org(org_id)
+    _, service_map = _resolve_active_services(repo, org_id, counters)
     services = (
         [service]
         if service
@@ -760,6 +1094,7 @@ def get_org_queue(
             key=lambda t: int(t.get("number", 0)),
         )
         stats = repo.get_service_stats(org_id, svc)
+        fallback_sec = _service_fallback_seconds(service_map, svc)
         for tok in active_tokens:
             result.append(
                 build_token_response(
@@ -768,6 +1103,7 @@ def get_org_queue(
                     counters,
                     stats,
                     include_wait_metrics=True,
+                    fallback_seconds=fallback_sec,
                 )
             )
     return result
@@ -871,11 +1207,16 @@ def get_org_stats(
                 waiting_by_service[svc] = waiting_by_service.get(svc, 0) + 1
 
     active_counters_list = [c for c in counters if _is_counter_active(c)]
+    ordered_active, service_map = _resolve_active_services(repo, org_id, counters)
 
     service_names: list[str] = []
     for counter in sorted(active_counters_list, key=lambda item: str(item.get("id", ""))):
         svc = str(counter.get("service") or "")
         if svc and svc not in service_names:
+            service_names.append(svc)
+    for svc_cfg in ordered_active:
+        svc = svc_cfg["id"]
+        if svc not in service_names:
             service_names.append(svc)
     for svc in sorted(waiting_by_service.keys()):
         if waiting_by_service[svc] > 0 and svc not in service_names:
@@ -894,6 +1235,7 @@ def get_org_stats(
             ahead_count=waiting_cnt,
             durations=recent,
             active_counters=max(1, active_cnt),
+            fallback_seconds=_service_fallback_seconds(service_map, svc),
         )
         service_metrics[svc] = wait_info
         per_service.append(
@@ -1041,7 +1383,14 @@ def join_queue(
         if resp["id"] == token_doc["id"]:
             return resp
     stats = repo.get_service_stats(org_id, service)
-    return build_token_response(token_doc, [token_doc], counters, stats)
+    _, service_map = _resolve_active_services(repo, org_id, counters)
+    return build_token_response(
+        token_doc,
+        [token_doc],
+        counters,
+        stats,
+        fallback_seconds=_service_fallback_seconds(service_map, service),
+    )
 
 
 def get_user_token(
@@ -1060,12 +1409,14 @@ def get_user_token(
     active_tokens = repo.list_today_active_tokens(org_id, service, current_time)
     counters = repo.list_counters_for_org(org_id)
     stats = repo.get_service_stats(org_id, service)
+    _, service_map = _resolve_active_services(repo, org_id, counters)
     return build_token_response(
         token_doc,
         active_tokens,
         counters,
         stats,
         include_wait_metrics=True,
+        fallback_seconds=_service_fallback_seconds(service_map, service),
     )
 
 

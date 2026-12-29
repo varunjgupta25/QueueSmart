@@ -59,6 +59,13 @@ class QueueRepository(Protocol):
     def get_org(self, org_id: str) -> dict[str, Any] | None: ...
     def upsert_org(self, org: dict[str, Any]) -> dict[str, Any]: ...
 
+    def list_org_services(
+        self, org_id: str, include_inactive: bool = False
+    ) -> list[dict[str, Any]]: ...
+    def upsert_org_service(
+        self, org_id: str, service_doc: dict[str, Any]
+    ) -> dict[str, Any]: ...
+
     def list_org_staff(
         self, org_id: str, include_inactive: bool = False
     ) -> list[dict[str, Any]]: ...
@@ -197,6 +204,32 @@ class FirestoreRepository:
 
     def _staff_col(self, org_id: str):
         return self._orgs.document(org_id).collection("staff")
+
+    def _services_col(self, org_id: str):
+        return self._orgs.document(org_id).collection("services")
+
+    def list_org_services(
+        self, org_id: str, include_inactive: bool = False
+    ) -> list[dict[str, Any]]:
+        docs = [
+            {"id": snap.id, **(snap.to_dict() or {})}
+            for snap in self._services_col(org_id).stream()
+        ]
+        if include_inactive:
+            return docs
+        return [d for d in docs if d.get("active", True) is not False]
+
+    def upsert_org_service(
+        self, org_id: str, service_doc: dict[str, Any]
+    ) -> dict[str, Any]:
+        doc_id = str(service_doc["id"]).strip().lower()
+        payload = {
+            **service_doc,
+            "id": doc_id,
+            "org_id": org_id,
+        }
+        self._services_col(org_id).document(doc_id).set(payload, merge=True)
+        return payload
 
     def list_org_staff(
         self, org_id: str, include_inactive: bool = False
@@ -921,6 +954,7 @@ class FakeRepository:
         self.users: dict[str, dict[str, Any]] = {}
         self.otps: dict[str, dict[str, Any]] = {}
         self.orgs: dict[str, dict[str, Any]] = {}
+        self.org_services: dict[str, dict[str, dict[str, Any]]] = {}
         self.org_staff: dict[str, dict[str, dict[str, Any]]] = {}
         self.counters: dict[str, dict[str, Any]] = {}
         self.tokens: dict[str, dict[str, Any]] = {}
@@ -991,6 +1025,32 @@ class FakeRepository:
             existing = self.orgs.get(org["id"], {})
             merged = {**existing, **deepcopy(org)}
             self.orgs[org["id"]] = merged
+            return deepcopy(merged)
+
+    def list_org_services(
+        self, org_id: str, include_inactive: bool = False
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            svc_map = self.org_services.get(org_id, {})
+            docs = [deepcopy(d) for d in svc_map.values()]
+            if include_inactive:
+                return docs
+            return [d for d in docs if d.get("active", True) is not False]
+
+    def upsert_org_service(
+        self, org_id: str, service_doc: dict[str, Any]
+    ) -> dict[str, Any]:
+        doc_id = str(service_doc["id"]).strip().lower()
+        with self._lock:
+            svc_map = self.org_services.setdefault(org_id, {})
+            existing = svc_map.get(doc_id, {})
+            merged = {
+                **existing,
+                **deepcopy(service_doc),
+                "id": doc_id,
+                "org_id": org_id,
+            }
+            svc_map[doc_id] = merged
             return deepcopy(merged)
 
     def list_staff_users(self) -> list[dict[str, Any]]:

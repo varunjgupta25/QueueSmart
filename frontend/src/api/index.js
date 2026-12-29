@@ -6,6 +6,8 @@ import {
   mockCallNext,
   mockCompleteToken,
   mockCreateCounter,
+  mockCreateService,
+  mockDeleteService,
   mockDropCounter,
   mockGetCounters,
   mockGetMyToken,
@@ -14,6 +16,7 @@ import {
   mockGetOrgStaff,
   mockGetOrgStats,
   mockGetOrgs,
+  mockGetServiceCatalog,
   mockGetServices,
   mockJoinQueue,
   mockLeaveQueue,
@@ -116,6 +119,46 @@ export async function getServices(orgId) {
     return mockGetServices(orgId);
   }
   return request(`/api/orgs/${encodeURIComponent(orgId)}/services`);
+}
+
+export async function getServiceCatalog(orgId) {
+  if (USE_MOCKS) {
+    assertMockSessionValid();
+    await delay(150);
+    return mockGetServiceCatalog(orgId);
+  }
+  return request(`/api/orgs/${encodeURIComponent(orgId)}/services/catalog`);
+}
+
+export async function createService(orgId, { name, prefix, code, avg_service_seconds }) {
+  if (USE_MOCKS) {
+    assertMockSessionValid();
+    await delay(150);
+    return mockCreateService(orgId, { name, prefix, code, avg_service_seconds });
+  }
+  return request(`/api/orgs/${encodeURIComponent(orgId)}/services`, {
+    method: 'POST',
+    body: JSON.stringify({
+      name,
+      ...(prefix ? { prefix } : {}),
+      ...(code ? { code } : {}),
+      ...(typeof avg_service_seconds === 'number' && Number.isFinite(avg_service_seconds)
+        ? { avg_service_seconds }
+        : {}),
+    }),
+  });
+}
+
+export async function deleteService(orgId, serviceId) {
+  if (USE_MOCKS) {
+    assertMockSessionValid();
+    await delay(150);
+    return mockDeleteService(orgId, serviceId);
+  }
+  return request(
+    `/api/orgs/${encodeURIComponent(orgId)}/services/${encodeURIComponent(serviceId)}`,
+    { method: 'DELETE' }
+  );
 }
 
 // TEMP: real call lands when backend queue join endpoint is swapped in

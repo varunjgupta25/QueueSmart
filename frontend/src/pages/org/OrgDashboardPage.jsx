@@ -13,10 +13,13 @@ import {
 import {
   addOrgStaff,
   createCounter,
+  createService,
+  deleteService,
   dropCounter,
   getOrgStaff,
   getOrgStats,
   getOrgs,
+  getServiceCatalog,
   removeOrgStaff,
   subscribeEvents,
   subscribeQueue,
@@ -27,9 +30,9 @@ import { AlertBanner } from '../../components/AlertBanner';
 import { ConnectionBadge } from '../../components/ConnectionBadge';
 import { Footer } from '../../components/Footer';
 import { Navbar } from '../../components/Navbar';
+import { DashboardSkeleton } from '../../components/Skeletons';
 import { StatusBadge } from '../../components/StatusBadge';
 import {
-  SERVICE_METADATA,
   formatEstimatedWait,
   getServiceLabel,
   maskEmail,
@@ -56,7 +59,15 @@ export function OrgDashboardPage() {
   const [actionNotice, setActionNotice] = useState('');
   const [lastUpdated, setLastUpdated] = useState(null);
 
-  const [newService, setNewService] = useState('cash');
+  const [serviceCatalog, setServiceCatalog] = useState([]);
+  const [newServiceName, setNewServiceName] = useState('');
+  const [newServicePrefix, setNewServicePrefix] = useState('');
+  const [addingService, setAddingService] = useState(false);
+  const [serviceError, setServiceError] = useState('');
+  const [confirmDeleteServiceId, setConfirmDeleteServiceId] = useState('');
+  const [deletingServiceId, setDeletingServiceId] = useState('');
+
+  const [newService, setNewService] = useState('');
   const [newLabel, setNewLabel] = useState('');
   const [newCounterId, setNewCounterId] = useState('');
   const [creating, setCreating] = useState(false);
@@ -78,13 +89,28 @@ export function OrgDashboardPage() {
     setRefreshing(true);
     setErrorMessage('');
     try {
-      const [data, staff] = await Promise.all([
+      const [data, staff, catalog] = await Promise.all([
         getOrgStats(orgId),
         getOrgStaff(orgId).catch(() => []),
+        getServiceCatalog(orgId).catch(() => []),
       ]);
+      const safeCatalog = Array.isArray(catalog) ? catalog : [];
       setStats(data);
       setStaffList(Array.isArray(staff) ? staff : []);
+      setServiceCatalog(safeCatalog);
       setLastUpdated(new Date());
+      const availableIds = Array.from(
+        new Set([
+          ...safeCatalog.map((item) => item.id),
+          ...(data?.per_service || []).map((item) => item.service),
+        ])
+      ).filter(Boolean);
+      setNewService((prev) =>
+        prev && availableIds.includes(prev) ? prev : availableIds[0] || ''
+      );
+      setConfirmDeleteServiceId((prev) =>
+        prev && safeCatalog.some((s) => s.id === prev) ? prev : ''
+      );
       setConfirmDropId((prev) =>
         prev && (data?.per_counter || []).some((row) => row.counter_id === prev) ? prev : ''
       );
@@ -189,9 +215,57 @@ export function OrgDashboardPage() {
     navigate('/org/login', { replace: true });
   };
 
+  const handleCreateService = async (e) => {
+    e.preventDefault();
+    if (!selectedOrgId || addingService) return;
+    const trimmedName = newServiceName.trim();
+    if (!trimmedName || !/[a-zA-Z0-9]/.test(trimmedName)) {
+      setServiceError('Please enter a service name with letters or numbers.');
+      return;
+    }
+
+    setAddingService(true);
+    setServiceError('');
+    setErrorMessage('');
+    setActionNotice('');
+    try {
+      const created = await createService(selectedOrgId, {
+        name: trimmedName,
+        prefix: newServicePrefix.trim() || undefined,
+      });
+      setNewServiceName('');
+      setNewServicePrefix('');
+      setNewService(created.id);
+      setActionNotice(`Added service "${created.name}".`);
+      await loadStats(selectedOrgId, { silent: true });
+    } catch (err) {
+      setServiceError(getErrorMessage(err, 'Unable to add service.'));
+    } finally {
+      setAddingService(false);
+    }
+  };
+
+  const handleConfirmDeleteService = async (svc) => {
+    if (!selectedOrgId || deletingServiceId) return;
+    setDeletingServiceId(svc.id);
+    setServiceError('');
+    setErrorMessage('');
+    setActionNotice('');
+    try {
+      await deleteService(selectedOrgId, svc.id);
+      setConfirmDeleteServiceId('');
+      setActionNotice(`Removed service "${svc.name}".`);
+      await loadStats(selectedOrgId, { silent: true });
+    } catch (err) {
+      setServiceError(getErrorMessage(err, 'Unable to remove service.'));
+    } finally {
+      setDeletingServiceId('');
+    }
+  };
+
   const handleCreateCounter = async (e) => {
     e.preventDefault();
-    if (!selectedOrgId || creating) return;
+    if (!selectedOrgId || !newService || creating) return;
     setCreating(true);
     setErrorMessage('');
     setActionNotice('');
@@ -204,7 +278,7 @@ export function OrgDashboardPage() {
       setNewLabel('');
       setNewCounterId('');
       setActionNotice(
-        `Created ${created.label || `Counter ${created.id}`} for ${getServiceLabel(created.service)}.`
+        `Created ${created.label || `Counter ${created.id}`} for ${getServiceLabel(created.service, serviceCatalog)}.`
       );
       await loadStats(selectedOrgId, { silent: true });
     } catch (err) {
@@ -374,14 +448,7 @@ export function OrgDashboardPage() {
         <AlertBanner variant="success" title="Counter updated" message={actionNotice} />
 
         {loading ? (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-lg">
-            {[1, 2, 3, 4].map((n) => (
-              <div
-                key={n}
-                className="h-28 rounded-lg bg-surface border border-border animate-pulse"
-              />
-            ))}
-          </div>
+          <DashboardSkeleton />
         ) : (
           <>
             {/* Top Row: 4 Stat Cards */}
@@ -453,7 +520,7 @@ export function OrgDashboardPage() {
                       <div key={item.service} className="flex flex-col gap-xs">
                         <div className="flex flex-wrap items-center justify-between gap-sm">
                           <span className="font-label text-label-md text-on-surface">
-                            {getServiceLabel(item.service)}
+                            {getServiceLabel(item.service, serviceCatalog)}
                           </span>
                           <div className="flex flex-wrap items-center gap-md font-label text-label-md text-muted tabular-nums">
                             <span>Avg handling: {formatSeconds(item.avg_service_seconds)}</span>
@@ -467,6 +534,146 @@ export function OrgDashboardPage() {
                             style={{ width: `${widthPct}%` }}
                           />
                         </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* Services Management */}
+            <section
+              aria-label="Services management"
+              className="bg-surface border border-border rounded-lg p-lg shadow-sm flex flex-col gap-md"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-md">
+                <div>
+                  <h2 className="font-title text-title-md text-on-surface">Services</h2>
+                  <p className="font-body text-body-md text-muted">
+                    Configure any queue service for your branch before assigning counters.
+                  </p>
+                </div>
+                <span className="font-body text-body-md text-muted tabular-nums">
+                  {serviceCatalog.length} active
+                </span>
+              </div>
+
+              <AlertBanner variant="error" title="Service notice" message={serviceError} />
+
+              <form
+                onSubmit={handleCreateService}
+                className="p-md rounded-md bg-background border border-border flex flex-wrap items-end gap-sm"
+                noValidate
+              >
+                <label className="flex flex-col gap-1 flex-1 min-w-[220px]" htmlFor="new-service-name">
+                  <span className="font-label text-body-md text-muted">Service name</span>
+                  <input
+                    id="new-service-name"
+                    name="service_name"
+                    type="text"
+                    placeholder="e.g. General Consultation, Document Pickup, Express Desk"
+                    value={newServiceName}
+                    onChange={(e) => {
+                      setNewServiceName(e.target.value);
+                      if (serviceError) setServiceError('');
+                    }}
+                    disabled={addingService}
+                    className="h-[40px] px-sm rounded-md bg-surface border border-border text-body-md text-on-surface placeholder:text-muted focus:border-primary focus:outline-none"
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1 w-[130px]" htmlFor="new-service-prefix">
+                  <span className="font-label text-body-md text-muted">Token prefix</span>
+                  <input
+                    id="new-service-prefix"
+                    name="service_prefix"
+                    type="text"
+                    maxLength={12}
+                    placeholder="e.g. A, DOC"
+                    value={newServicePrefix}
+                    onChange={(e) => {
+                      setNewServicePrefix(e.target.value);
+                      if (serviceError) setServiceError('');
+                    }}
+                    disabled={addingService}
+                    className="h-[40px] px-sm rounded-md bg-surface border border-border text-body-md text-on-surface placeholder:text-muted focus:border-primary focus:outline-none"
+                  />
+                </label>
+
+                <button
+                  type="submit"
+                  disabled={addingService || !selectedOrgId}
+                  className="inline-flex items-center gap-xs h-[40px] px-md rounded-md bg-primary text-on-primary font-label text-label-md hover:opacity-95 disabled:opacity-60"
+                >
+                  <Plus className="w-4 h-4" aria-hidden="true" />
+                  <span>{addingService ? 'Adding...' : 'Add service'}</span>
+                </button>
+              </form>
+
+              {serviceCatalog.length === 0 ? (
+                <p className="font-body text-body-md text-muted">
+                  No services configured yet. Add one above to get started.
+                </p>
+              ) : (
+                <div className="flex flex-wrap gap-sm">
+                  {serviceCatalog.map((svc) => {
+                    const inUse = (svc.active_counters || 0) > 0 || (svc.waiting || 0) > 0;
+                    const isConfirming = confirmDeleteServiceId === svc.id;
+                    return (
+                      <div
+                        key={svc.id}
+                        className="inline-flex flex-wrap items-center gap-sm px-md py-sm rounded-md bg-background border border-border"
+                      >
+                        <div className="flex items-center gap-xs">
+                          <span className="font-label text-label-md text-on-surface">
+                            {svc.name}
+                          </span>
+                          {svc.prefix && (
+                            <span className="px-1.5 py-0.5 rounded bg-primary-soft text-primary font-label text-xs">
+                              {svc.prefix}
+                            </span>
+                          )}
+                          <span className="font-body text-xs text-muted tabular-nums">
+                            {svc.active_counters || 0} counter
+                            {(svc.active_counters || 0) === 1 ? '' : 's'}
+                          </span>
+                        </div>
+
+                        {isConfirming ? (
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => handleConfirmDeleteService(svc)}
+                              disabled={deletingServiceId === svc.id}
+                              className="px-2 py-0.5 rounded-sm bg-danger text-on-primary font-label text-xs disabled:opacity-60"
+                            >
+                              {deletingServiceId === svc.id ? 'Removing...' : 'Confirm'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteServiceId('')}
+                              className="px-2 py-0.5 rounded-sm border border-border bg-surface text-on-surface font-label text-xs"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={inUse}
+                            title={
+                              inUse
+                                ? 'Drop active counters and finish waiting tokens before removing'
+                                : `Remove ${svc.name}`
+                            }
+                            aria-label={`Remove ${svc.name}`}
+                            onClick={() => setConfirmDeleteServiceId(svc.id)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-sm border border-danger/40 text-danger font-label text-xs hover:bg-surface disabled:opacity-40 disabled:border-border disabled:text-muted disabled:cursor-not-allowed"
+                          >
+                            <Trash2 className="w-3 h-3" aria-hidden="true" />
+                            <span>{inUse ? 'In use' : 'Remove'}</span>
+                          </button>
+                        )}
                       </div>
                     );
                   })}
@@ -494,17 +701,17 @@ export function OrgDashboardPage() {
                     name="service"
                     value={newService}
                     onChange={(e) => setNewService(e.target.value)}
-                    disabled={creating}
+                    disabled={creating || (serviceCatalog.length === 0 && waitingByService.length === 0)}
                     className="h-[40px] px-sm rounded-md bg-surface border border-border text-body-md text-on-surface focus:border-primary focus:outline-none"
                   >
                     {Array.from(
                       new Set([
-                        ...Object.keys(SERVICE_METADATA),
+                        ...serviceCatalog.map((item) => item.id),
                         ...waitingByService.map((item) => item.service),
                       ])
                     ).map((svcKey) => (
                       <option key={svcKey} value={svcKey}>
-                        {getServiceLabel(svcKey)}
+                        {getServiceLabel(svcKey, serviceCatalog)}
                       </option>
                     ))}
                   </select>
@@ -516,7 +723,7 @@ export function OrgDashboardPage() {
                     id="new-counter-label"
                     name="label"
                     type="text"
-                    placeholder="e.g. Express Cash"
+                    placeholder="e.g. Desk 1 or Express Window"
                     value={newLabel}
                     onChange={(e) => setNewLabel(e.target.value)}
                     disabled={creating}
@@ -540,7 +747,7 @@ export function OrgDashboardPage() {
 
                 <button
                   type="submit"
-                  disabled={creating || !selectedOrgId}
+                  disabled={creating || !selectedOrgId || !newService}
                   className="inline-flex items-center gap-xs h-[40px] px-md rounded-md bg-primary text-on-primary font-label text-label-md hover:opacity-95 disabled:opacity-60"
                 >
                   <Plus className="w-4 h-4" aria-hidden="true" />
@@ -581,7 +788,7 @@ export function OrgDashboardPage() {
                               {row.label ? `${row.label} (${row.counter_id})` : `Counter ${row.counter_id}`}
                             </td>
                             <td className="py-md px-md font-body text-body-md text-on-surface">
-                              {getServiceLabel(row.service)}
+                              {getServiceLabel(row.service, serviceCatalog)}
                             </td>
                             <td className="py-md px-md">
                               <StatusBadge status={row.status} />

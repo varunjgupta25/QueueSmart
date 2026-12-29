@@ -6,6 +6,7 @@ import {
   getCounters,
   getOrgQueue,
   getOrgs,
+  getServiceCatalog,
   skipToken,
   subscribeEvents,
   subscribeQueue,
@@ -18,6 +19,7 @@ import { CounterPanel } from '../../components/CounterPanel';
 import { Footer } from '../../components/Footer';
 import { Navbar } from '../../components/Navbar';
 import { QueueList } from '../../components/QueueList';
+import { CounterWorkspaceSkeleton } from '../../components/Skeletons';
 import { formatCounterLabel, formatTokenNumber, getServiceLabel } from '../../utils/formatters';
 
 const COUNTER_STORAGE_KEY = 'queuesmart_staff_counter_id';
@@ -35,6 +37,7 @@ export function OrgCounterPage() {
   const [orgs, setOrgs] = useState([]);
   const [selectedOrgId, setSelectedOrgId] = useState('');
   const [counters, setCounters] = useState([]);
+  const [serviceCatalog, setServiceCatalog] = useState([]);
   const [selectedCounterId, setSelectedCounterId] = useState(() => {
     try {
       return sessionStorage.getItem(COUNTER_STORAGE_KEY) || '';
@@ -86,9 +89,15 @@ export function OrgCounterPage() {
   const loadCountersForOrg = useCallback(
     (orgId) => {
       if (!orgId) return Promise.resolve();
-      return getCounters(orgId)
-        .then((list) => {
+      return Promise.all([
+        getCounters(orgId),
+        getServiceCatalog(orgId).catch(() => []),
+      ])
+        .then(([list, catalog]) => {
           setCounters(list);
+          if (Array.isArray(catalog)) {
+            setServiceCatalog(catalog);
+          }
           if (list.length > 0) {
             setSelectedCounterId((prev) => {
               const matched = prev && list.some((c) => String(c.id) === String(prev));
@@ -344,7 +353,7 @@ export function OrgCounterPage() {
               >
                 {counters.map((counter) => (
                   <option key={counter.id} value={String(counter.id)}>
-                    {formatCounterLabel(counter)} — {getServiceLabel(counter.service)}
+                    {formatCounterLabel(counter)} — {getServiceLabel(counter.service, serviceCatalog)}
                   </option>
                 ))}
               </select>
@@ -354,7 +363,7 @@ export function OrgCounterPage() {
           <div className="flex items-center gap-sm">
             {selectedCounter && (
               <span className="inline-flex items-center px-md py-xs rounded-full bg-primary-soft text-primary font-label text-label-md">
-                {formatCounterLabel(selectedCounter)} · {getServiceLabel(selectedCounter.service)}
+                {formatCounterLabel(selectedCounter)} · {getServiceLabel(selectedCounter.service, serviceCatalog)}
               </span>
             )}
             <ConnectionBadge orgId={selectedOrgId} />
@@ -362,10 +371,7 @@ export function OrgCounterPage() {
         </section>
 
         {loadingInit ? (
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-lg">
-            <div className="lg:col-span-2 h-72 rounded-lg bg-surface border border-border animate-pulse" />
-            <div className="h-72 rounded-lg bg-surface border border-border animate-pulse" />
-          </div>
+          <CounterWorkspaceSkeleton />
         ) : counters.length === 0 ? (
           <div className="bg-surface border border-border rounded-lg p-xl text-center">
             <h1 className="font-headline text-headline-md text-on-surface">

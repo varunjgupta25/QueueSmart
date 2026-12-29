@@ -52,7 +52,11 @@ const ERROR_MESSAGES = {
   INVALID_TRANSITION: () => 'That action is not allowed for the token’s current status.',
   COUNTER_NOT_FOUND: () => 'Selected counter could not be found.',
   COUNTER_EXISTS: () => 'A counter with that ID already exists.',
-  INVALID_SERVICE: () => 'Please choose a valid service name.',
+  INVALID_SERVICE: (err) => err?.error || 'Please choose a valid service name.',
+  SERVICE_EXISTS: (err) =>
+    err?.error || 'A service with that name or token prefix already exists for this branch.',
+  SERVICE_IN_USE: (err) =>
+    err?.error || 'Drop active counters and finish waiting tokens before removing this service.',
   STAFF_EXISTS: () => 'That email is already an active staff member.',
   STAFF_NOT_FOUND: () => 'Active staff member could not be found.',
   LAST_MANAGER: () => 'Cannot remove the last remaining manager.',

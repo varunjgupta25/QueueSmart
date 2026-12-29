@@ -47,6 +47,25 @@ class ServiceSummaryResponse(BaseModel):
     eta_minutes: int
 
 
+class CreateServiceRequest(BaseModel):
+    name: str = Field(..., min_length=1)
+    prefix: str | None = None
+    code: str | None = None
+    avg_service_seconds: int | None = None
+
+
+class OrgServiceResponse(BaseModel):
+    id: str
+    org_id: str
+    name: str
+    prefix: str | None = None
+    avg_service_seconds: int = 180
+    active: bool = True
+    active_counters: int = 0
+    waiting: int = 0
+    created_at: str | None = None
+
+
 class CounterResponse(BaseModel):
     id: str
     service: str
@@ -90,6 +109,7 @@ class BranchCounterSummary(BaseModel):
 class BranchServiceDetail(BaseModel):
     service: str
     label: str
+    prefix: str | None = None
     waiting: int
     counters: list[BranchCounterSummary]
     estimated_wait_seconds: int

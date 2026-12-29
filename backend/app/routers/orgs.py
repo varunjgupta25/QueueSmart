@@ -10,9 +10,11 @@ from app.schemas import (
     AddStaffRequest,
     CounterResponse,
     CreateCounterRequest,
+    CreateServiceRequest,
     OkResponse,
     OrgQrResponse,
     OrgResponse,
+    OrgServiceResponse,
     OrgStatsResponse,
     QrLookupRequest,
     QrLookupResponse,
@@ -82,6 +84,49 @@ def list_org_services(
 ) -> list[ServiceSummaryResponse]:
     summaries = queue_engine.get_org_services(repo, org_id)
     return [ServiceSummaryResponse(**item) for item in summaries]
+
+
+@router.get("/{org_id}/services/catalog", response_model=list[OrgServiceResponse])
+def list_org_service_catalog(
+    org_id: str,
+    _current_user: dict[str, Any] = Depends(get_current_user),
+    repo: QueueRepository = Depends(get_repo),
+) -> list[OrgServiceResponse]:
+    catalog = queue_engine.list_org_service_catalog(repo, org_id)
+    return [OrgServiceResponse(**item) for item in catalog]
+
+
+@router.post(
+    "/{org_id}/services",
+    response_model=OrgServiceResponse,
+    status_code=201,
+)
+def create_org_service(
+    org_id: str,
+    body: CreateServiceRequest,
+    _staff_user: dict[str, Any] = Depends(require_staff),
+    repo: QueueRepository = Depends(get_repo),
+) -> OrgServiceResponse:
+    created = queue_engine.create_org_service(
+        repo=repo,
+        org_id=org_id,
+        name=body.name,
+        prefix=body.prefix,
+        code=body.code,
+        avg_service_seconds=body.avg_service_seconds,
+    )
+    return OrgServiceResponse(**created)
+
+
+@router.delete("/{org_id}/services/{service_id}", response_model=OkResponse)
+def delete_org_service(
+    org_id: str,
+    service_id: str,
+    _staff_user: dict[str, Any] = Depends(require_staff),
+    repo: QueueRepository = Depends(get_repo),
+) -> OkResponse:
+    queue_engine.delete_org_service(repo=repo, org_id=org_id, service_id=service_id)
+    return OkResponse(ok=True)
 
 
 @router.get(

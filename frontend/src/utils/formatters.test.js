@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { formatEstimatedWait, formatTokenNumber, maskEmail } from './formatters.js';
+import {
+  formatEstimatedWait,
+  formatTokenNumber,
+  getServiceLabel,
+  maskEmail,
+} from './formatters.js';
 
 test('formatTokenNumber pads number and ignores token.id', () => {
   assert.equal(formatTokenNumber({ id: 'uuid-999', number: 14 }), 'T-014');
@@ -24,4 +29,11 @@ test('formatEstimatedWait handles next-in-line (< 1 min) and minute estimates', 
     '~12 min'
   );
   assert.equal(formatEstimatedWait({ position: 3, eta_minutes: 6 }), '~6 min');
+});
+
+test('getServiceLabel resolves custom catalog names and slug fallbacks', () => {
+  const catalog = [{ id: 'general-consultation', name: 'General Consultation (OPD)' }];
+  assert.equal(getServiceLabel('general-consultation', catalog), 'General Consultation (OPD)');
+  assert.equal(getServiceLabel('document-pickup'), 'Document Pickup');
+  assert.equal(getServiceLabel('cash'), 'Cash Deposit & Withdrawal');
 });

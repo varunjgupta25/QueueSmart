@@ -10,7 +10,43 @@ const DEFAULT_SERVICE_SECONDS = {
   cash: 180,
   account: 240,
   loan: 360,
+  kyc: 180,
 };
+
+const DEFAULT_SERVICE_NAMES = {
+  cash: 'Cash Deposit & Withdrawal',
+  account: 'Account Opening',
+  loan: 'Loan Enquiry',
+  kyc: 'KYC Verification',
+};
+
+function slugifyService(value) {
+  return String(value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'item';
+}
+
+function buildDefaultServicesForOrg(orgId) {
+  const counters = seedData.counters?.[orgId] || [];
+  const seen = new Set();
+  const list = [];
+  for (const c of counters) {
+    if (!c.service || seen.has(c.service)) continue;
+    seen.add(c.service);
+    list.push({
+      id: c.service,
+      org_id: orgId,
+      name: DEFAULT_SERVICE_NAMES[c.service] || c.service,
+      prefix: null,
+      avg_service_seconds: DEFAULT_SERVICE_SECONDS[c.service] || 180,
+      active: true,
+      created_at: new Date().toISOString(),
+    });
+  }
+  return list;
+}
 
 const queueListeners = new Set();
 const orgEventListeners = new Set();
@@ -32,6 +68,7 @@ function getChannel() {
 
 function cloneSeed() {
   const staffByOrg = {};
+  const servicesByOrg = {};
   for (const org of seedData.orgs) {
     staffByOrg[org.id] = [
       {
@@ -43,6 +80,7 @@ function cloneSeed() {
         added_at: new Date().toISOString(),
       },
     ];
+    servicesByOrg[org.id] = buildDefaultServicesForOrg(org.id);
   }
   return JSON.parse(
     JSON.stringify({
@@ -50,6 +88,7 @@ function cloneSeed() {
       nextNumber: seedData.nextNumber,
       counters: seedData.counters,
       staffByOrg,
+      servicesByOrg,
     })
   );
 }
@@ -115,6 +154,7 @@ function readState() {
           nextNumber: parsed.nextNumber,
           counters: parsed.counters || JSON.parse(JSON.stringify(seedData.counters)),
           staffByOrg: parsed.staffByOrg || cloneSeed().staffByOrg,
+          servicesByOrg: parsed.servicesByOrg || cloneSeed().servicesByOrg,
         };
       }
     }
@@ -129,11 +169,13 @@ function readState() {
 }
 
 function writeState(state, changedOrgId, changedService, broadcast = true) {
+  const defaults = cloneSeed();
   const normalized = {
     tokens: recomputeQueue(state.tokens),
     nextNumber: state.nextNumber,
     counters: state.counters || JSON.parse(JSON.stringify(seedData.counters)),
-    staffByOrg: state.staffByOrg || cloneSeed().staffByOrg,
+    staffByOrg: state.staffByOrg || defaults.staffByOrg,
+    servicesByOrg: state.servicesByOrg || defaults.servicesByOrg,
   };
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
@@ -281,22 +323,157 @@ export function mockGetOrgs() {
   return seedData.orgs.map((org) => ({ ...org }));
 }
 
+function getActiveServicesForOrg(state, orgId) {
+  const persisted = (state.servicesByOrg?.[orgId] || []).filter((s) => s.active !== false);
+  const counters = (state.counters?.[orgId] || []).filter((c) => c.status !== 'closed');
+  const byId = new Map(persisted.map((s) => [s.id, s]));
+  for (const c of counters) {
+    if (c.service && !byId.has(c.service)) {
+      byId.set(c.service, {
+        id: c.service,
+        org_id: orgId,
+        name: DEFAULT_SERVICE_NAMES[c.service] || c.service,
+        prefix: null,
+        avg_service_seconds: DEFAULT_SERVICE_SECONDS[c.service] || 180,
+        active: true,
+        created_at: new Date().toISOString(),
+      });
+    }
+  }
+  return Array.from(byId.values());
+}
+
 export function mockGetServices(orgId) {
   const orgExists = seedData.orgs.some((o) => o.id === orgId);
   if (!orgExists) {
     throw { error: 'Organization not found', code: 'ORG_NOT_FOUND' };
   }
   const state = readState();
-  return seedData.serviceCatalog.map((service) => {
+  return getActiveServicesForOrg(state, orgId).map((svc) => {
     const waitingCount = state.tokens.filter(
-      (t) => t.org_id === orgId && t.service === service && t.status === 'waiting'
+      (t) => t.org_id === orgId && t.service === svc.id && t.status === 'waiting'
     ).length;
+    const avgSec = svc.avg_service_seconds || 180;
     return {
-      service,
+      service: svc.id,
       waiting: waitingCount,
-      eta_minutes: waitingCount * 3,
+      eta_minutes: waitingCount > 0 ? Math.ceil((waitingCount * avgSec) / 60) : 0,
     };
   });
+}
+
+export function mockGetServiceCatalog(orgId) {
+  const orgExists = seedData.orgs.some((o) => o.id === orgId);
+  if (!orgExists) {
+    throw { error: 'Organization not found', code: 'ORG_NOT_FOUND' };
+  }
+  const state = readState();
+  const orgCounters = (state.counters?.[orgId] || []).filter((c) => c.status !== 'closed');
+  return getActiveServicesForOrg(state, orgId).map((svc) => ({
+    ...svc,
+    active_counters: orgCounters.filter((c) => c.service === svc.id).length,
+    waiting: state.tokens.filter(
+      (t) => t.org_id === orgId && t.service === svc.id && t.status === 'waiting'
+    ).length,
+  }));
+}
+
+export function mockCreateService(orgId, { name, prefix, code, avg_service_seconds } = {}) {
+  const orgExists = seedData.orgs.some((o) => o.id === orgId);
+  if (!orgExists) {
+    throw { error: 'Organization not found', code: 'ORG_NOT_FOUND' };
+  }
+  const cleanName = String(name || '').trim();
+  if (!cleanName || !/[a-zA-Z0-9]/.test(cleanName)) {
+    throw { error: 'Service name must not be empty.', code: 'INVALID_SERVICE' };
+  }
+  const serviceId = slugifyService(cleanName);
+  const rawPrefix = String(prefix || code || '').trim();
+  const cleanPrefix = rawPrefix ? rawPrefix.toUpperCase() : null;
+  if (cleanPrefix && !/^[A-Z0-9_-]{1,12}$/.test(cleanPrefix)) {
+    throw {
+      error: 'Token prefix must be 1-12 letters, numbers, hyphens, or underscores.',
+      code: 'INVALID_SERVICE',
+    };
+  }
+  const resolvedAvg =
+    avg_service_seconds == null ? 180 : Math.round(Number(avg_service_seconds));
+  if (!Number.isFinite(resolvedAvg) || resolvedAvg < 15 || resolvedAvg > 3600) {
+    throw { error: 'Average service time must be between 15 and 3600 seconds.', code: 'INVALID_SERVICE' };
+  }
+
+  const state = readState();
+  const activeServices = getActiveServicesForOrg(state, orgId);
+  if (
+    activeServices.some(
+      (s) =>
+        s.id === serviceId ||
+        String(s.name || '').trim().toLowerCase() === cleanName.toLowerCase() ||
+        (cleanPrefix && String(s.prefix || '').toUpperCase() === cleanPrefix)
+    )
+  ) {
+    throw { error: `Service '${cleanName}' already exists for this branch.`, code: 'SERVICE_EXISTS' };
+  }
+
+  const entry = {
+    id: serviceId,
+    org_id: orgId,
+    name: cleanName,
+    prefix: cleanPrefix,
+    avg_service_seconds: resolvedAvg,
+    active: true,
+    created_at: new Date().toISOString(),
+  };
+  const existingList = state.servicesByOrg?.[orgId] || [];
+  const nextList = existingList.some((s) => s.id === serviceId)
+    ? existingList.map((s) => (s.id === serviceId ? entry : s))
+    : [...existingList, entry];
+  writeState(
+    { ...state, servicesByOrg: { ...state.servicesByOrg, [orgId]: nextList } },
+    orgId,
+    serviceId
+  );
+  return { ...entry, active_counters: 0, waiting: 0 };
+}
+
+export function mockDeleteService(orgId, serviceId) {
+  const orgExists = seedData.orgs.some((o) => o.id === orgId);
+  if (!orgExists) {
+    throw { error: 'Organization not found', code: 'ORG_NOT_FOUND' };
+  }
+  const state = readState();
+  const key = slugifyService(serviceId);
+  const activeServices = getActiveServicesForOrg(state, orgId);
+  const target = activeServices.find((s) => s.id === serviceId || s.id === key);
+  if (!target) {
+    throw { error: 'Service not found.', code: 'SERVICE_NOT_FOUND' };
+  }
+  const orgCounters = (state.counters?.[orgId] || []).filter((c) => c.status !== 'closed');
+  if (orgCounters.some((c) => c.service === target.id)) {
+    throw {
+      error: `Drop active counters for '${target.name}' before removing the service.`,
+      code: 'SERVICE_IN_USE',
+    };
+  }
+  const hasWaiting = state.tokens.some(
+    (t) => t.org_id === orgId && t.service === target.id && isActiveStatus(t.status)
+  );
+  if (hasWaiting) {
+    throw {
+      error: `Complete or skip active tokens for '${target.name}' before removing it.`,
+      code: 'SERVICE_IN_USE',
+    };
+  }
+  const existingList = state.servicesByOrg?.[orgId] || [];
+  const nextList = existingList.some((s) => s.id === target.id)
+    ? existingList.map((s) => (s.id === target.id ? { ...s, active: false } : s))
+    : [...existingList, { ...target, active: false }];
+  writeState(
+    { ...state, servicesByOrg: { ...state.servicesByOrg, [orgId]: nextList } },
+    orgId,
+    target.id
+  );
+  return { ok: true };
 }
 
 export function mockJoinQueue({ org_id, service, lat, lng, qr_token }) {
@@ -304,12 +481,14 @@ export function mockJoinQueue({ org_id, service, lat, lng, qr_token }) {
   if (!org) {
     throw { error: 'Organization not found', code: 'ORG_NOT_FOUND' };
   }
-  if (!seedData.serviceCatalog.includes(service)) {
+  const state = readState();
+  const orgCounters = (state.counters?.[org_id] || []).filter((c) => c.status !== 'closed');
+  const offered = orgCounters.some((c) => c.service === service);
+  if (!offered) {
     throw { error: 'Service not found', code: 'SERVICE_NOT_FOUND' };
   }
 
   const userEmail = getCurrentUserEmail();
-  const state = readState();
 
   const existingActive = state.tokens.find(
     (t) => t.user_email === userEmail && isActiveStatus(t.status)
@@ -548,11 +727,13 @@ export function mockGetOrgStats(orgId) {
   const state = readState();
   const orgTokens = state.tokens.filter((t) => t.org_id === orgId);
   const orgCounters = (state.counters?.[orgId] || []).filter((c) => c.status !== 'closed');
+  const activeServices = getActiveServicesForOrg(state, orgId);
+  const serviceMetaById = new Map(activeServices.map((s) => [s.id, s]));
 
   const waitingByService = {};
-  for (const svc of seedData.serviceCatalog) {
-    waitingByService[svc] = orgTokens.filter(
-      (t) => t.service === svc && t.status === 'waiting'
+  for (const svc of activeServices) {
+    waitingByService[svc.id] = orgTokens.filter(
+      (t) => t.service === svc.id && t.status === 'waiting'
     ).length;
   }
 
@@ -567,6 +748,22 @@ export function mockGetOrgStats(orgId) {
         )
       : 0;
 
+  const per_service = activeServices.map((svc) => {
+    const activeCnt = orgCounters.filter((c) => c.service === svc.id).length;
+    const waitingCnt = waitingByService[svc.id] || 0;
+    const avgSec = svc.avg_service_seconds || DEFAULT_SERVICE_SECONDS[svc.id] || 180;
+    const estWaitSec =
+      waitingCnt > 0 ? Math.ceil((waitingCnt * avgSec) / Math.max(1, activeCnt)) : 0;
+    return {
+      service: svc.id,
+      waiting: waitingCnt,
+      active_counters: activeCnt,
+      avg_service_seconds: avgSec,
+      estimated_wait_seconds: estWaitSec,
+      estimated_wait_minutes: estWaitSec > 0 ? Math.ceil(estWaitSec / 60) : 0,
+    };
+  });
+
   const per_counter = orgCounters.map((c) => {
     const activeToken = orgTokens.find(
       (t) =>
@@ -578,6 +775,10 @@ export function mockGetOrgStats(orgId) {
     ).length;
     const status =
       c.status === 'closed' ? 'closed' : activeToken ? 'busy' : 'idle';
+    const avgSec =
+      serviceMetaById.get(c.service)?.avg_service_seconds ||
+      DEFAULT_SERVICE_SECONDS[c.service] ||
+      180;
 
     return {
       counter_id: String(c.id),
@@ -586,7 +787,7 @@ export function mockGetOrgStats(orgId) {
       ...(c.label ? { label: c.label } : {}),
       waiting: waitingByService[c.service] || 0,
       served_today: servedByCounter,
-      avg_service_seconds: DEFAULT_SERVICE_SECONDS[c.service] || 180,
+      avg_service_seconds: avgSec,
     };
   });
 
@@ -594,6 +795,7 @@ export function mockGetOrgStats(orgId) {
     served_today: doneTokens.length,
     avg_wait_minutes: avgWaitMinutes,
     per_counter,
+    per_service,
   };
 }
 
@@ -724,23 +926,20 @@ export function mockGetOrgCheckInInfo(orgId) {
   if (!org) {
     throw { error: 'Organization not found', code: 'ORG_NOT_FOUND' };
   }
+  const state = readState();
+  const activeServices = new Map(
+    getActiveServicesForOrg(state, orgId).map((s) => [s.id, s])
+  );
   const stats = mockGetOrgStats(orgId);
   const byService = new Map();
   for (const row of stats.per_counter) {
     if (row.status === 'closed') continue;
     if (!byService.has(row.service)) {
+      const svcMeta = activeServices.get(row.service);
       byService.set(row.service, {
         service: row.service,
-        label:
-          row.service === 'cash'
-            ? 'Cash Deposit & Withdrawal'
-            : row.service === 'loan'
-              ? 'Loan Enquiry'
-              : row.service === 'kyc'
-                ? 'KYC Verification'
-                : row.service === 'account'
-                  ? 'Account Opening'
-                  : row.service,
+        label: svcMeta?.name || DEFAULT_SERVICE_NAMES[row.service] || row.service,
+        prefix: svcMeta?.prefix || null,
         waiting: row.waiting || 0,
         counters: [],
         estimated_wait_seconds: (row.waiting || 0) * (row.avg_service_seconds || 180),

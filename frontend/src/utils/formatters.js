@@ -21,8 +21,29 @@ export const SERVICE_METADATA = {
   },
 };
 
-export function getServiceLabel(service) {
-  return SERVICE_METADATA[service]?.label || service;
+export function getServiceLabel(service, catalog = null) {
+  if (!service) return '';
+  if (catalog) {
+    if (typeof catalog.get === 'function' && catalog.get(service)?.name) {
+      return catalog.get(service).name;
+    }
+    if (Array.isArray(catalog)) {
+      const matched = catalog.find((item) => (item.id || item.service) === service);
+      if (matched?.name || matched?.label) return matched.name || matched.label;
+    } else if (typeof catalog === 'object' && catalog[service]) {
+      const entry = catalog[service];
+      if (typeof entry === 'string') return entry;
+      if (entry?.name || entry?.label) return entry.name || entry.label;
+    }
+  }
+  if (SERVICE_METADATA[service]?.label) {
+    return SERVICE_METADATA[service].label;
+  }
+  return String(service)
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(' ');
 }
 
 export function getServiceCountersLabel(service) {

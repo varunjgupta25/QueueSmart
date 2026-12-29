@@ -1,4 +1,4 @@
-import { Banknote, ChevronRight, Landmark, ShieldCheck, UserPlus } from 'lucide-react';
+import { Banknote, ChevronRight, Landmark, Layers, ShieldCheck, UserPlus } from 'lucide-react';
 import {
   formatEstimatedWait,
   getServiceCountersLabel,
@@ -12,6 +12,7 @@ const SERVICE_ICONS = {
   'user-plus': UserPlus,
   'shield-check': ShieldCheck,
   landmark: Landmark,
+  layers: Layers,
 };
 
 function getEtaTone(etaMinutes) {
@@ -29,6 +30,7 @@ function getCounterStatusDotClass(status) {
 export function ServiceCard({
   service,
   label: customLabel,
+  prefix,
   waiting = 0,
   etaMinutes = 0,
   estimatedWaitSeconds,
@@ -40,8 +42,8 @@ export function ServiceCard({
   onSelect,
   onJoin,
 }) {
-  const iconName = SERVICE_METADATA[service]?.icon || 'banknote';
-  const Icon = SERVICE_ICONS[iconName] || Banknote;
+  const iconName = SERVICE_METADATA[service]?.icon || 'layers';
+  const Icon = SERVICE_ICONS[iconName] || Layers;
   const label = customLabel || getServiceLabel(service);
   const effectiveEtaMinutes =
     estimatedWaitMinutes ??
@@ -68,7 +70,14 @@ export function ServiceCard({
             <Icon className="w-6 h-6" />
           </div>
           <div className="min-w-0">
-            <h2 className="font-title text-title-md text-on-surface truncate">{label}</h2>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <h2 className="font-title text-title-md text-on-surface truncate">{label}</h2>
+              {prefix && (
+                <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-primary-soft text-primary font-label text-xs shrink-0">
+                  {prefix}
+                </span>
+              )}
+            </div>
             <p className="font-body text-body-md text-muted tabular-nums">
               {waiting} {waiting === 1 ? 'person' : 'people'} waiting
             </p>

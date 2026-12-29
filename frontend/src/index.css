@@ -7,3 +7,34 @@
     @apply bg-background text-on-surface font-body antialiased;
   }
 }
+
+@keyframes qs-scan-line {
+  0%,
+  100% {
+    transform: translateY(0%);
+    opacity: 0.7;
+  }
+  50% {
+    transform: translateY(156px);
+    opacity: 1;
+  }
+}
+
+.qs-scan-line {
+  animation: qs-scan-line 2.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-pulse,
+  .animate-spin,
+  .qs-scan-line {
+    animation: none !important;
+  }
+
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+  }
+}
