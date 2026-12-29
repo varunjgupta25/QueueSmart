@@ -125,6 +125,18 @@ def mount_frontend_dist(app_instance: FastAPI, dist_dir: Path) -> bool:
         if cleaned:
             candidate = (resolved_dist / cleaned).resolve()
             if candidate.is_relative_to(resolved_dist) and candidate.is_file():
+                if cleaned.endswith(".webmanifest"):
+                    return FileResponse(
+                        candidate,
+                        media_type="application/manifest+json",
+                        headers={"Cache-Control": "no-cache"},
+                    )
+                if cleaned in ("sw.js", "registerSW.js") or cleaned.startswith("workbox-"):
+                    return FileResponse(
+                        candidate,
+                        media_type="application/javascript",
+                        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+                    )
                 return FileResponse(candidate)
 
         return FileResponse(index_file)

@@ -14,6 +14,8 @@ import { ContactPage } from './pages/ContactPage';
 import { PrivacyPolicyPage } from './pages/PrivacyPolicyPage';
 import { CookiePolicyPage } from './pages/CookiePolicyPage';
 import { TermsPage } from './pages/TermsPage';
+import { InstallAppPrompt } from './components/InstallAppPrompt';
+import { OfflineBanner } from './components/OfflineBanner';
 import { StorageNoticeBanner } from './components/StorageNoticeBanner';
 
 export default function App() {
@@ -107,6 +109,8 @@ export default function App() {
 
           <Route path="*" element={<Navigate to="/login" replace />} />
         </Routes>
+        <OfflineBanner />
+        <InstallAppPrompt />
         <StorageNoticeBanner />
       </BrowserRouter>
     </AuthProvider>

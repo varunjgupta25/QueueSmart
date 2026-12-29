@@ -135,6 +135,8 @@ def test_mount_frontend_dist_serves_spa_and_keeps_api_404(tmp_path):
     assets_dir.mkdir(parents=True)
     (dist_dir / "index.html").write_text("<html><body>SPA_ROOT</body></html>", encoding="utf-8")
     (assets_dir / "app.js").write_text("console.log('ok');", encoding="utf-8")
+    (dist_dir / "manifest.webmanifest").write_text('{"name":"QueueSmart"}', encoding="utf-8")
+    (dist_dir / "sw.js").write_text("self.addEventListener('fetch', () => {});", encoding="utf-8")
 
     test_app = FastAPI()
     register_exception_handlers(test_app)
@@ -150,6 +152,14 @@ def test_mount_frontend_dist_serves_spa_and_keeps_api_404(tmp_path):
         assert client.get("/privacy").text == "<html><body>SPA_ROOT</body></html>"
         assert client.get("/org/entrance-qr").text == "<html><body>SPA_ROOT</body></html>"
         assert client.get("/assets/app.js").text == "console.log('ok');"
+
+        manifest_res = client.get("/manifest.webmanifest")
+        assert manifest_res.status_code == 200
+        assert "application/manifest+json" in manifest_res.headers.get("content-type", "")
+
+        sw_res = client.get("/sw.js")
+        assert sw_res.status_code == 200
+        assert "no-cache" in sw_res.headers.get("cache-control", "")
 
         missing_api = client.get("/api/does-not-exist")
         assert missing_api.status_code == 404
