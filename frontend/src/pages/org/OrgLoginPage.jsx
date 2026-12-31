@@ -171,9 +171,9 @@ export function OrgLoginPage() {
         {/* Left Half: Brand Panel */}
         <section
           aria-label="QueueSmart brand"
-          className="bg-primary text-on-primary p-2xl flex flex-col justify-between"
+          className="relative overflow-hidden bg-primary text-on-primary p-2xl flex flex-col justify-between"
         >
-          <div className="flex items-center gap-sm">
+          <div className="relative z-10 flex items-center gap-sm">
             <div
               className="w-11 h-11 rounded-md bg-surface text-primary flex items-center justify-center shrink-0"
               aria-hidden="true"
@@ -183,7 +183,7 @@ export function OrgLoginPage() {
             <span className="font-headline text-headline-md text-on-primary">QueueSmart</span>
           </div>
 
-          <div className="max-w-lg flex flex-col gap-md my-auto py-2xl">
+          <div className="relative z-10 max-w-lg flex flex-col gap-md mt-xl mb-auto py-lg">
             <h1 className="font-display text-display-lg text-on-primary text-balance">
               Run your queue, not the crowd
             </h1>
@@ -193,7 +193,23 @@ export function OrgLoginPage() {
             </p>
           </div>
 
-          <div className="flex items-center justify-between gap-md">
+          <div className="h-[260px] pointer-events-none" aria-hidden="true">
+            <div className="diag-queue-stage">
+              {[0, 1, 2, 3, 4, 5, 6].map((idx) => (
+                <div key={idx} className="diag-person">
+                  <svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+                    <circle cx="24" cy="14" r="8" fill="#FFFFFF" />
+                    <path
+                      d="M8 42C8 32.0589 15.1634 25 24 25C32.8366 25 40 32.0589 40 42V44C40 45.1046 39.1046 46 38 46H10C8.89543 46 8 45.1046 8 44V42Z"
+                      fill="#FFFFFF"
+                    />
+                  </svg>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="relative z-10 flex items-center justify-between gap-md">
             <p className="font-body text-body-md text-on-primary/80">
               QueueSmart Organization Portal
             </p>

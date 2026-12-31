@@ -42,12 +42,118 @@
   animation: qs-scan-line 2.2s ease-in-out infinite;
 }
 
+.diag-queue-stage {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: 100%;
+  height: 420px;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.diag-person {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 78px;
+  height: 78px;
+  animation: diag-queue-curve 7s infinite cubic-bezier(0.45, 0.05, 0.55, 0.95);
+  will-change: transform, opacity;
+}
+
+.diag-person:nth-of-type(1) { animation-delay: 0s; }
+.diag-person:nth-of-type(2) { animation-delay: -1s; }
+.diag-person:nth-of-type(3) { animation-delay: -2s; }
+.diag-person:nth-of-type(4) { animation-delay: -3s; }
+.diag-person:nth-of-type(5) { animation-delay: -4s; }
+.diag-person:nth-of-type(6) { animation-delay: -5s; }
+.diag-person:nth-of-type(7) { animation-delay: -6s; }
+
+.diag-person svg {
+  width: 100%;
+  height: 100%;
+  filter: drop-shadow(0 10px 18px rgba(15, 23, 42, 0.22));
+}
+
+@keyframes diag-queue-curve {
+  0% {
+    opacity: 0;
+    transform: translate(-28px, 375px) scale(0.7);
+  }
+  7% {
+    opacity: 0.45;
+    transform: translate(16px, 335px) scale(0.76);
+  }
+  14.28% {
+    opacity: 0.45;
+    transform: translate(16px, 335px) scale(0.76);
+  }
+  21.4% {
+    opacity: 0.58;
+    transform: translate(75px, 260px) scale(0.81);
+  }
+  28.57% {
+    opacity: 0.58;
+    transform: translate(75px, 260px) scale(0.81);
+  }
+  35.7% {
+    opacity: 0.72;
+    transform: translate(150px, 185px) scale(0.86);
+  }
+  42.85% {
+    opacity: 0.72;
+    transform: translate(150px, 185px) scale(0.86);
+  }
+  50% {
+    opacity: 0.84;
+    transform: translate(240px, 120px) scale(0.91);
+  }
+  57.14% {
+    opacity: 0.84;
+    transform: translate(240px, 120px) scale(0.91);
+  }
+  64.3% {
+    opacity: 0.94;
+    transform: translate(340px, 70px) scale(0.96);
+  }
+  71.42% {
+    opacity: 0.94;
+    transform: translate(340px, 70px) scale(0.96);
+  }
+  78.6% {
+    opacity: 1;
+    transform: translate(445px, 35px) scale(1);
+  }
+  85.71% {
+    opacity: 1;
+    transform: translate(445px, 35px) scale(1);
+  }
+  93% {
+    opacity: 0.4;
+    transform: translate(500px, 20px) scale(1.03);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(530px, 12px) scale(1.05);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-pulse,
   .animate-spin,
-  .qs-scan-line {
+  .qs-scan-line,
+  .diag-person {
     animation: none !important;
   }
+
+  .diag-person:nth-of-type(1) { opacity: 0.45; transform: translate(16px, 335px) scale(0.76); }
+  .diag-person:nth-of-type(2) { opacity: 0.58; transform: translate(75px, 260px) scale(0.81); }
+  .diag-person:nth-of-type(3) { opacity: 0.72; transform: translate(150px, 185px) scale(0.86); }
+  .diag-person:nth-of-type(4) { opacity: 0.84; transform: translate(240px, 120px) scale(0.91); }
+  .diag-person:nth-of-type(5) { opacity: 0.94; transform: translate(340px, 70px) scale(0.96); }
+  .diag-person:nth-of-type(6) { opacity: 1; transform: translate(445px, 35px) scale(1); }
+  .diag-person:nth-of-type(7) { opacity: 0; }
 
   *,
   *::before,
