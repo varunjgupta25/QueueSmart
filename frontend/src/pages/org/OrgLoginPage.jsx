@@ -5,7 +5,7 @@ import { demoStaffLogin, getPublicConfig, requestOtp, verifyOtp } from '../../ap
 import { getErrorMessage } from '../../api/errorMessages';
 import { consumeSessionExpiredMessage } from '../../api/http';
 import { useAuth } from '../../auth/AuthContext';
-import { isStaffPortalRole } from '../../auth/ProtectedRoute';
+import { getRoleHomePath, isStaffPortalRole } from '../../auth/ProtectedRoute';
 import { AlertBanner } from '../../components/AlertBanner';
 import { BrandMark } from '../../components/BrandMark';
 import { Footer } from '../../components/Footer';
@@ -61,7 +61,7 @@ export function OrgLoginPage() {
   }, [seconds]);
 
   if (isAuthenticated && isStaffPortalRole(user?.role)) {
-    return <Navigate to="/org" replace />;
+    return <Navigate to={getRoleHomePath(user?.role, user)} replace />;
   }
 
   const handleRequestOtp = async (e) => {
@@ -113,7 +113,7 @@ export function OrgLoginPage() {
       }
 
       login(result);
-      navigate('/org', { replace: true });
+      navigate(getRoleHomePath(result.user.role, result.user), { replace: true });
     } catch (err) {
       setErrorMessage(formatStaffAuthError(err, 'Invalid OTP. Please try again.'));
       setOtp('');
@@ -147,7 +147,7 @@ export function OrgLoginPage() {
     try {
       const result = await demoStaffLogin();
       login(result);
-      navigate('/org', { replace: true });
+      navigate(getRoleHomePath(result.user?.role, result.user), { replace: true });
     } catch (err) {
       setErrorMessage(
         formatStaffAuthError(err, 'Could not start evaluator demo sandbox right now.')

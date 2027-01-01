@@ -1,11 +1,27 @@
 import { Navigate } from 'react-router-dom';
 import { isProfileComplete, useAuth } from './AuthContext';
 
-export function isStaffPortalRole(role) {
-  return role === 'staff' || role === 'admin';
+export function normalizeRole(role) {
+  const raw = String(role || '').trim().toLowerCase();
+  return raw === 'admin' ? 'manager' : raw;
 }
 
-export function ProtectedRoute({
+export function isStaffPortalRole(role) {
+  const norm = normalizeRole(role);
+  return norm === 'staff' || norm === 'manager' || norm === 'super_admin';
+}
+
+export function getRoleHomePath(role, user) {
+  const norm = normalizeRole(role);
+  if (norm === 'super_admin') return '/super-admin';
+  if (norm === 'manager') return '/manager';
+  if (norm === 'staff') return '/counter';
+  if (user && !isProfileComplete(user)) return '/user/profile';
+  return '/user';
+}
+
+export function RequireRole({
+  allowedRoles,
   requiredRole,
   requireProfile = false,
   loginPath = '/login',
@@ -17,21 +33,22 @@ export function ProtectedRoute({
     return <Navigate to={loginPath} replace />;
   }
 
-  if (requiredRole === 'staff') {
-    if (!isStaffPortalRole(user?.role)) {
-      return <Navigate to="/user" replace />;
-    }
-    return children;
+  const role = normalizeRole(user?.role);
+  const allowedList = Array.isArray(allowedRoles)
+    ? allowedRoles.map(normalizeRole)
+    : requiredRole
+      ? [normalizeRole(requiredRole)]
+      : null;
+
+  if (allowedList && !allowedList.includes(role)) {
+    return <Navigate to={getRoleHomePath(role, user)} replace />;
   }
 
-  if (requiredRole && user?.role !== requiredRole) {
-    const fallbackHome = isStaffPortalRole(user?.role) ? '/org' : '/user';
-    return <Navigate to={fallbackHome} replace />;
-  }
-
-  if (requiredRole === 'user' && requireProfile && !isProfileComplete(user)) {
+  if (role === 'user' && requireProfile && !isProfileComplete(user)) {
     return <Navigate to="/user/profile" replace />;
   }
 
   return children;
 }
+
+export const ProtectedRoute = RequireRole;

@@ -1,6 +1,6 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AuthProvider } from './auth/AuthContext';
-import { ProtectedRoute } from './auth/ProtectedRoute';
+import { RequireRole } from './auth/ProtectedRoute';
 import { LoginPage } from './pages/LoginPage';
 import { VerifyOtpPage } from './pages/VerifyOtpPage';
 import { UserCheckInPage } from './pages/user/UserCheckInPage';
@@ -10,6 +10,7 @@ import { OrgLoginPage } from './pages/org/OrgLoginPage';
 import { OrgCounterPage } from './pages/org/OrgCounterPage';
 import { OrgEntranceQrPage } from './pages/org/OrgEntranceQrPage';
 import { OrgDashboardPage } from './pages/org/OrgDashboardPage';
+import { SuperAdminPage } from './pages/org/SuperAdminPage';
 import { AboutPage } from './pages/AboutPage';
 import { ContactPage } from './pages/ContactPage';
 import { PrivacyPolicyPage } from './pages/PrivacyPolicyPage';
@@ -36,85 +37,89 @@ export default function App() {
           <Route
             path="/user/profile"
             element={
-              <ProtectedRoute requiredRole="user" loginPath="/login">
+              <RequireRole allowedRoles={['user']} loginPath="/login">
                 <UserProfilePage />
-              </ProtectedRoute>
+              </RequireRole>
             }
           />
           <Route
             path="/user"
             element={
-              <ProtectedRoute requiredRole="user" loginPath="/login" requireProfile>
+              <RequireRole allowedRoles={['user']} loginPath="/login" requireProfile>
                 <UserCheckInPage />
-              </ProtectedRoute>
+              </RequireRole>
             }
           />
           <Route
             path="/user/checkin"
             element={
-              <ProtectedRoute requiredRole="user" loginPath="/login" requireProfile>
+              <RequireRole allowedRoles={['user']} loginPath="/login" requireProfile>
                 <UserCheckInPage />
-              </ProtectedRoute>
+              </RequireRole>
             }
           />
           <Route
             path="/user/token"
             element={
-              <ProtectedRoute requiredRole="user" loginPath="/login" requireProfile>
+              <RequireRole allowedRoles={['user']} loginPath="/login" requireProfile>
                 <UserLiveTokenPage />
-              </ProtectedRoute>
+              </RequireRole>
             }
           />
           <Route
             path="/user/*"
             element={
-              <ProtectedRoute requiredRole="user" loginPath="/login">
+              <RequireRole allowedRoles={['user']} loginPath="/login">
                 <Navigate to="/user" replace />
-              </ProtectedRoute>
+              </RequireRole>
             }
           />
 
-          <Route path="/org/login" element={<OrgLoginPage />} />
+          {/* Shared Staff / Manager / Super Admin Login */}
+          <Route path="/staff" element={<OrgLoginPage />} />
+          <Route path="/org/login" element={<Navigate to="/staff" replace />} />
+
           <Route
-            path="/org"
+            path="/super-admin"
             element={
-              <ProtectedRoute requiredRole="staff" loginPath="/org/login">
-                <Navigate to="/org/dashboard" replace />
-              </ProtectedRoute>
+              <RequireRole allowedRoles={['super_admin']} loginPath="/staff">
+                <SuperAdminPage />
+              </RequireRole>
             }
           />
+
           <Route
-            path="/org/dashboard"
+            path="/manager"
             element={
-              <ProtectedRoute requiredRole="staff" loginPath="/org/login">
+              <RequireRole allowedRoles={['manager']} loginPath="/staff">
                 <OrgDashboardPage />
-              </ProtectedRoute>
+              </RequireRole>
             }
           />
           <Route
-            path="/org/counter"
+            path="/manager/entrance-qr"
             element={
-              <ProtectedRoute requiredRole="staff" loginPath="/org/login">
-                <OrgCounterPage />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/org/entrance-qr"
-            element={
-              <ProtectedRoute requiredRole="staff" loginPath="/org/login">
+              <RequireRole allowedRoles={['manager']} loginPath="/staff">
                 <OrgEntranceQrPage />
-              </ProtectedRoute>
+              </RequireRole>
             }
           />
+
           <Route
-            path="/org/*"
+            path="/counter"
             element={
-              <ProtectedRoute requiredRole="staff" loginPath="/org/login">
-                <Navigate to="/org/dashboard" replace />
-              </ProtectedRoute>
+              <RequireRole allowedRoles={['staff', 'manager']} loginPath="/staff">
+                <OrgCounterPage />
+              </RequireRole>
             }
           />
+
+          {/* Legacy /org/* redirects */}
+          <Route path="/org" element={<Navigate to="/manager" replace />} />
+          <Route path="/org/dashboard" element={<Navigate to="/manager" replace />} />
+          <Route path="/org/counter" element={<Navigate to="/counter" replace />} />
+          <Route path="/org/entrance-qr" element={<Navigate to="/manager/entrance-qr" replace />} />
+          <Route path="/org/*" element={<Navigate to="/staff" replace />} />
 
           <Route path="*" element={<Navigate to="/login" replace />} />
         </Routes>

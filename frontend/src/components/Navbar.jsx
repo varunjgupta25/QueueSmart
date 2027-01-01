@@ -2,6 +2,13 @@ import { LogOut } from 'lucide-react';
 import { NavLink } from 'react-router-dom';
 import { BrandMark } from './BrandMark';
 
+const ROLE_LABELS = {
+  super_admin: 'Super Admin',
+  manager: 'Manager',
+  staff: 'Staff',
+  user: 'Customer',
+};
+
 export function Navbar({
   user,
   onLogout,
@@ -9,6 +16,9 @@ export function Navbar({
   desktop = false,
   navLinks = [],
 }) {
+  const displayName = user?.display_name || user?.full_name;
+  const roleLabel = ROLE_LABELS[user?.role] || user?.role;
+
   return (
     <header
       className={`bg-surface border-b border-border ${
@@ -31,14 +41,14 @@ export function Navbar({
             </span>
             {user?.email && (
               <span className="font-body text-body-md text-muted truncate">
-                {user.full_name ? `${user.full_name} · ${user.email}` : user.email}
+                {displayName ? `${displayName} · ${user.email}` : user.email}
               </span>
             )}
           </div>
         </div>
 
         {navLinks.length > 0 && (
-          <nav aria-label="Staff navigation" className="flex items-center gap-xs">
+          <nav aria-label="Portal navigation" className="flex items-center gap-xs">
             {navLinks.map((item) => (
               <NavLink
                 key={item.to}
@@ -68,9 +78,9 @@ export function Navbar({
             Demo Sandbox ({user.org_id || 'demo-branch'})
           </span>
         )}
-        {user?.role && (
-          <span className="inline-flex items-center px-sm py-xs rounded-full bg-primary-soft text-primary font-label text-label-md capitalize">
-            {user.role}
+        {roleLabel && (
+          <span className="inline-flex items-center px-sm py-xs rounded-full bg-primary-soft text-primary font-label text-label-md">
+            {roleLabel}
           </span>
         )}
         <button

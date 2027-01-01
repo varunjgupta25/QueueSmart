@@ -231,9 +231,8 @@ export function QrScanner({
         if (hasDecodedRef.current || cancelled) return;
         hasDecodedRef.current = true;
         const trimmed = String(decodedText || '').trim();
-        const looksLikeQs1 = trimmed.startsWith('QS1:');
         triggerScanHaptic();
-        setDecodedPreview(looksLikeQs1 ? 'QS1: branch QR locked' : 'QR code detected');
+        setDecodedPreview(trimmed.includes('.') ? 'QueueSmart QR locked' : 'QR code detected');
         setScannerState('decoded');
         const reducedMotion =
           typeof window !== 'undefined' &&
@@ -371,12 +370,12 @@ export function QrScanner({
       const decodedText = await fileScanner.scanFile(file, false);
       const trimmed = String(decodedText || '').trim();
       triggerScanHaptic();
-      setDecodedPreview(trimmed.startsWith('QS1:') ? 'QS1: branch QR locked' : 'QR code detected');
+      setDecodedPreview(trimmed.includes('.') ? 'QueueSmart QR locked' : 'QR code detected');
       await stopScanner();
       onScanRef.current?.(trimmed);
     } catch {
       setFileError(
-        'Could not read a QueueSmart QS1 QR from that image. Try a clearer photo or paste the QS1: code below.'
+        'Could not read a QueueSmart QR from that image. Try a clearer photo or paste the code below.'
       );
     } finally {
       try {
@@ -434,7 +433,7 @@ export function QrScanner({
               : 'bg-background border-border text-muted'
           }`}
         >
-          3. QS1 Locked
+          3. QR Locked
         </div>
       </div>
 
@@ -496,12 +495,12 @@ export function QrScanner({
               <span className="qs-scan-line absolute top-2 left-2 right-2 h-0.5 rounded-full bg-primary/90 shadow-sm" />
             </div>
             <span className="mt-sm px-2.5 py-1 rounded-full bg-on-surface/75 text-on-primary font-label text-xs">
-              Align QueueSmart QS1: QR inside frame
+              Align QueueSmart QR inside frame
             </span>
           </div>
         )}
 
-        {/* Instant QS1 Lock-On / Verification Feedback */}
+        {/* Instant Lock-On / Verification Feedback */}
         {isLockedState && (
           <div
             role="status"
@@ -510,10 +509,10 @@ export function QrScanner({
           >
             <CheckCircle2 className="w-10 h-10" aria-hidden="true" />
             <p className="font-title text-title-md">
-              {decodedPreview || 'QS1: branch QR locked'}
+              {decodedPreview || 'QueueSmart QR locked'}
             </p>
             <p className="font-body text-body-md text-on-surface">
-              Verifying 25m branch radius &amp; live counters…
+              Verifying entrance code &amp; live counters…
             </p>
           </div>
         )}
@@ -565,7 +564,7 @@ export function QrScanner({
               <>
                 <p className="font-label text-label-md text-on-surface">No camera detected</p>
                 <p className="font-body text-xs text-muted max-w-[300px]">
-                  This device has no available camera. Upload a QR photo or paste the QS1: code below.
+                  This device has no available camera. Upload a QR photo or paste the code below.
                 </p>
               </>
             )}
@@ -605,7 +604,7 @@ export function QrScanner({
         <AlertBanner
           variant="info"
           title="Camera stalled in an in-app browser?"
-          message="If you opened this link in WhatsApp or an embedded WebView, tap the menu (⋮) and choose Open in Chrome, or upload/paste the QS1: code below."
+          message="If you opened this link in WhatsApp or an embedded WebView, tap the menu (⋮) and choose Open in Chrome, or upload/paste the code below."
         />
       )}
 

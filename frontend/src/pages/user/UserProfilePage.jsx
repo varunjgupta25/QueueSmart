@@ -1,26 +1,32 @@
 import { useState } from 'react';
-import { Navigate, useNavigate } from 'react-router-dom';
+import { Link, Navigate, useNavigate } from 'react-router-dom';
 import { saveUserProfile } from '../../api';
 import { getErrorMessage } from '../../api/errorMessages';
 import { isProfileComplete, useAuth } from '../../auth/AuthContext';
-import { isStaffPortalRole } from '../../auth/ProtectedRoute';
+import { getRoleHomePath, isStaffPortalRole } from '../../auth/ProtectedRoute';
 import { AlertBanner } from '../../components/AlertBanner';
 import { BrandMark } from '../../components/BrandMark';
 import { Footer } from '../../components/Footer';
 import { AuthCardSkeleton } from '../../components/Skeletons';
 
+function cleanDisplayName(value) {
+  return String(value || '')
+    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function UserProfilePage() {
   const { user, updateProfile, logout } = useAuth();
   const navigate = useNavigate();
 
-  const [fullName, setFullName] = useState(() => user?.full_name || '');
-  const [phoneNumber, setPhoneNumber] = useState(() => user?.phone_number || '');
-  const [age, setAge] = useState(() => (user?.age ? String(user.age) : ''));
+  const [displayName, setDisplayName] = useState(() => user?.display_name || '');
+  const [consent, setConsent] = useState(() => Boolean(user?.consent_at));
   const [saving, setSaving] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
 
   if (isStaffPortalRole(user?.role)) {
-    return <Navigate to="/org" replace />;
+    return <Navigate to={getRoleHomePath(user?.role, user)} replace />;
   }
 
   if (isProfileComplete(user)) {
@@ -31,21 +37,13 @@ export function UserProfilePage() {
     e.preventDefault();
     if (saving) return;
 
-    const cleanName = fullName.trim();
-    const cleanPhone = phoneNumber.trim();
-    const digitCount = cleanPhone.replace(/\D/g, '').length;
-    const parsedAge = Number(age);
-
-    if (cleanName.length < 2) {
-      setErrorMessage('Please enter your full name.');
+    const cleaned = cleanDisplayName(displayName);
+    if (cleaned.length < 2 || cleaned.length > 60) {
+      setErrorMessage('Please enter a display name between 2 and 60 characters.');
       return;
     }
-    if (digitCount < 7 || digitCount > 15) {
-      setErrorMessage('Please enter a valid phone number.');
-      return;
-    }
-    if (!Number.isInteger(parsedAge) || parsedAge < 1 || parsedAge > 120) {
-      setErrorMessage('Please enter a valid age between 1 and 120.');
+    if (!consent) {
+      setErrorMessage('Please agree to the Privacy Policy before continuing.');
       return;
     }
 
@@ -53,10 +51,9 @@ export function UserProfilePage() {
     setErrorMessage('');
     try {
       const saved = await saveUserProfile({
-        email: user?.email,
-        full_name: cleanName,
-        phone_number: cleanPhone,
-        age: parsedAge,
+        display_name: cleaned,
+        consent: true,
+        consent_version: '2026-12-27',
       });
       updateProfile(saved);
       navigate('/user', { replace: true });
@@ -76,7 +73,6 @@ export function UserProfilePage() {
     <div className="min-h-screen bg-background text-on-surface font-body flex flex-col justify-between">
       <div className="flex-1 flex items-center justify-center p-md sm:p-lg">
         <main className="w-full max-w-md bg-surface border border-border rounded-lg p-lg sm:p-xl shadow-sm flex flex-col gap-lg">
-          {/* Minimal Top Brand Header */}
           <div className="flex items-center justify-between gap-sm">
             <div className="flex items-center gap-sm min-w-0">
               <div
@@ -101,83 +97,59 @@ export function UserProfilePage() {
             )}
           </div>
 
-          {/* Heading & Subtext */}
           <div className="flex flex-col gap-xs">
             <h1 className="font-headline text-headline-lg font-bold text-on-surface">
-              Complete your profile
+              Choose your display name
             </h1>
             <p className="font-body text-body-md text-muted">
-              Just a couple of quick details so the counter knows who to call when it&apos;s your turn.
+              Staff see only this name when your token is called — no phone number or age required.
             </p>
           </div>
 
           <AlertBanner variant="error" title="Check your details" message={errorMessage} />
 
-          {/* Profile Completion Form */}
           <form className="flex flex-col gap-md" onSubmit={handleSubmit} noValidate>
-            <label className="flex flex-col gap-xs" htmlFor="full-name">
+            <label className="flex flex-col gap-xs" htmlFor="display-name">
               <span className="font-label text-label-md text-on-surface">
-                Full name <span aria-hidden="true" className="text-danger">*</span>
+                Display name <span aria-hidden="true" className="text-danger">*</span>
               </span>
               <input
-                id="full-name"
-                name="fullName"
+                id="display-name"
+                name="displayName"
                 type="text"
                 autoComplete="name"
-                placeholder="e.g. Varun Gupta"
-                value={fullName}
+                maxLength={60}
+                placeholder="e.g. Varun G"
+                value={displayName}
                 onChange={(e) => {
-                  setFullName(e.target.value);
+                  setDisplayName(e.target.value);
                   if (errorMessage) setErrorMessage('');
                 }}
                 disabled={saving}
                 required
                 className="h-[46px] w-full bg-surface border border-border rounded-md px-md font-body text-body-md text-on-surface placeholder:text-muted focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-colors disabled:opacity-60"
               />
+              <span className="font-body text-xs text-muted">2 to 60 characters</span>
             </label>
 
-            <label className="flex flex-col gap-xs" htmlFor="phone-number">
-              <span className="font-label text-label-md text-on-surface">
-                Phone number <span aria-hidden="true" className="text-danger">*</span>
-              </span>
+            <label className="flex items-start gap-sm rounded-md border border-border bg-background p-md cursor-pointer">
               <input
-                id="phone-number"
-                name="phoneNumber"
-                type="tel"
-                autoComplete="tel"
-                placeholder="e.g. +91 98765 43210"
-                value={phoneNumber}
+                type="checkbox"
+                checked={consent}
                 onChange={(e) => {
-                  setPhoneNumber(e.target.value);
+                  setConsent(e.target.checked);
                   if (errorMessage) setErrorMessage('');
                 }}
                 disabled={saving}
-                required
-                className="h-[46px] w-full bg-surface border border-border rounded-md px-md font-body text-body-md text-on-surface placeholder:text-muted focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-colors disabled:opacity-60"
+                className="mt-1 h-4 w-4 rounded border-border text-primary focus:ring-primary"
               />
-            </label>
-
-            <label className="flex flex-col gap-xs" htmlFor="age">
-              <span className="font-label text-label-md text-on-surface">
-                Age <span aria-hidden="true" className="text-danger">*</span>
+              <span className="font-body text-xs text-muted leading-relaxed">
+                I agree to share my display name for queue calling as described in the{' '}
+                <Link to="/privacy" className="text-primary font-label hover:underline">
+                  Privacy Policy
+                </Link>
+                .
               </span>
-              <input
-                id="age"
-                name="age"
-                type="number"
-                inputMode="numeric"
-                min={1}
-                max={120}
-                placeholder="e.g. 21"
-                value={age}
-                onChange={(e) => {
-                  setAge(e.target.value);
-                  if (errorMessage) setErrorMessage('');
-                }}
-                disabled={saving}
-                required
-                className="h-[46px] w-full bg-surface border border-border rounded-md px-md font-body text-body-md text-on-surface placeholder:text-muted focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-colors disabled:opacity-60"
-              />
             </label>
 
             <div className="pt-xs">
@@ -191,10 +163,6 @@ export function UserProfilePage() {
             </div>
 
             {saving && <AuthCardSkeleton label="Saving profile…" />}
-
-            <p className="font-body text-xs text-muted text-center pt-xs">
-              Saved securely to your account. You won&apos;t have to enter this again.
-            </p>
           </form>
         </main>
       </div>

@@ -498,25 +498,27 @@ export function mockJoinQueue({ org_id, service, lat, lng, qr_token }) {
   }
 
   // TEMP: mock geofence check using org radius_m (authoritative check moves to backend Phase 4)
-  if (
-    typeof lat !== 'number' ||
-    typeof lng !== 'number' ||
-    !Number.isFinite(lat) ||
-    !Number.isFinite(lng)
-  ) {
-    throw { error: 'Outside branch radius', code: 'OUT_OF_RANGE' };
-  }
-  const distanceMeters = haversineMeters(lat, lng, org.lat, org.lng);
-  if (distanceMeters > org.radius_m) {
-    throw { error: 'Outside branch radius', code: 'OUT_OF_RANGE' };
+  const hasCoords =
+    typeof lat === 'number' &&
+    typeof lng === 'number' &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lng);
+  let presence = 'unverified';
+  if (hasCoords) {
+    const distanceMeters = haversineMeters(lat, lng, org.lat, org.lng);
+    if (distanceMeters > 300) {
+      throw { error: 'Outside branch radius', code: 'OUT_OF_RANGE' };
+    }
+    if (distanceMeters <= 25) {
+      presence = 'verified';
+    }
   }
 
-  // TEMP: mock QR verification ("QS1:demo-mumbai" succeeds; "QS1:demo-expired" simulates expired QR)
-  if (qr_token === 'QS1:demo-expired') {
-    throw { error: 'QR expired', code: 'EXPIRED_QR' };
+  if (!mockQrEnabled) {
+    throw { error: 'Entrance QR check-in is temporarily paused by the branch manager.', code: 'QR_PAUSED' };
   }
-  if (!String(qr_token).startsWith('QS1:') || qr_token === 'QS1:bad') {
-    throw { error: 'Invalid QR', code: 'INVALID_QR' };
+  if (!String(qr_token).includes('.') || qr_token === 'bad.qr') {
+    throw { error: 'Invalid QR', code: 'QR_INVALID' };
   }
 
   const number = state.nextNumber;
@@ -527,6 +529,7 @@ export function mockJoinQueue({ org_id, service, lat, lng, qr_token }) {
     service,
     number,
     status: 'waiting',
+    presence,
     position: 1,
     eta_minutes: 0,
     counter: null,
@@ -705,15 +708,199 @@ export function mockCompleteToken(counterId, orgIdHint = 'o1') {
   return transitionActiveCounterToken(counterId, 'done', orgIdHint);
 }
 
-// TEMP: mock-only QR generator returning fixed demo token with 60s expiry
-export function mockGetOrgQr(orgId) {
-  const orgExists = seedData.orgs.some((o) => o.id === orgId);
-  if (!orgExists) {
+let mockQrVersion = 1;
+let mockQrEnabled = true;
+const mockOrgs = seedData.orgs.map((o) => ({
+  ...o,
+  city: 'Mumbai',
+  status: 'active',
+  qr_enabled: true,
+  qr_version: 1,
+}));
+const mockManagers = [
+  {
+    email: 'manager@queuesmart.dev',
+    role: 'manager',
+    org_id: seedData.orgs[0]?.id || 'o1',
+    status: 'active',
+    created_by: 'super@queuesmart.app',
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+    expires_at: null,
+  },
+];
+
+function makeMockQrToken(orgId, src = 'manager') {
+  const payload = btoa(
+    JSON.stringify({
+      v: 1,
+      org: orgId,
+      ver: mockQrVersion,
+      iat: Math.floor(Date.now() / 1000),
+      src,
+      n: Math.random().toString(36).slice(2, 10),
+    })
+  )
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+  return `${payload}.mock_hmac_sig`;
+}
+
+export function mockGetManagerQr(orgId = seedData.orgs[0]?.id || 'o1') {
+  return {
+    qr_token: makeMockQrToken(orgId, 'manager'),
+    expires_in: 30,
+    rotates_every: 30,
+    enabled: mockQrEnabled,
+  };
+}
+
+export function mockPauseManagerQr() {
+  mockQrEnabled = false;
+  return { ok: true };
+}
+
+export function mockResumeManagerQr() {
+  mockQrEnabled = true;
+  return { ok: true };
+}
+
+export function mockRegenerateManagerQr(orgId = seedData.orgs[0]?.id || 'o1') {
+  mockQrVersion += 1;
+  return mockGetManagerQr(orgId);
+}
+
+export function mockGetCounterQr(counterId, orgId = seedData.orgs[0]?.id || 'o1') {
+  return {
+    qr_token: makeMockQrToken(orgId, `counter:${counterId}`),
+    expires_in: 30,
+    rotates_every: 30,
+    enabled: mockQrEnabled,
+  };
+}
+
+export function mockRecallToken(counterId, orgIdHint = 'o1') {
+  const orgId = findOrgIdForCounter(counterId, orgIdHint);
+  const state = readState();
+  const active = state.tokens.find(
+    (t) =>
+      t.org_id === orgId &&
+      String(t.counter) === String(counterId) &&
+      (t.status === 'called' || t.status === 'serving')
+  );
+  if (!active) {
+    throw { error: `No active token at Counter ${counterId}`, code: 'NO_TOKEN_AT_COUNTER' };
+  }
+  return { ok: true };
+}
+
+export function mockGetSuperAdminOrgs() {
+  return [...mockOrgs];
+}
+
+export function mockCreateSuperAdminOrg({ org_id, name, city, lat, lng, type = 'bank', status = 'active' }) {
+  const slug = slugifyService(org_id);
+  if (mockOrgs.some((o) => o.id === slug)) {
+    throw { error: `Organization '${slug}' already exists.`, code: 'ORG_EXISTS' };
+  }
+  const created = {
+    id: slug,
+    name: String(name || '').trim(),
+    city: String(city || '').trim(),
+    type,
+    lat: Number(lat),
+    lng: Number(lng),
+    radius_m: 25,
+    status,
+    qr_enabled: true,
+    qr_version: 1,
+  };
+  mockOrgs.push(created);
+  return created;
+}
+
+export function mockPatchSuperAdminOrg(orgId, updates) {
+  const idx = mockOrgs.findIndex((o) => o.id === orgId);
+  if (idx === -1) {
     throw { error: 'Organization not found', code: 'ORG_NOT_FOUND' };
   }
+  mockOrgs[idx] = { ...mockOrgs[idx], ...updates };
+  return mockOrgs[idx];
+}
+
+export function mockGetSuperAdminManagers() {
+  return [...mockManagers];
+}
+
+export function mockAssignSuperAdminManager({ email, org_id }) {
+  const clean = String(email || '').trim().toLowerCase();
+  if (mockManagers.some((m) => m.email === clean)) {
+    throw { error: `'${clean}' already exists.`, code: 'EMAIL_EXISTS' };
+  }
+  const entry = {
+    email: clean,
+    role: 'manager',
+    org_id,
+    status: 'active',
+    created_by: 'super@queuesmart.app',
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+    expires_at: null,
+  };
+  mockManagers.push(entry);
+  return entry;
+}
+
+export function mockRemoveSuperAdminManager(email) {
+  const clean = String(email || '').trim().toLowerCase();
+  const item = mockManagers.find((m) => m.email === clean);
+  if (!item) {
+    throw { error: 'Manager not found', code: 'MANAGER_NOT_FOUND' };
+  }
+  item.status = 'revoked';
+  return { ok: true };
+}
+
+export function mockGetManagerCounters(orgId = seedData.orgs[0]?.id || 'o1') {
+  const state = readState();
+  const list = state.counters?.[orgId] || [];
+  return list.map((c) => ({
+    id: String(c.id),
+    org_id: orgId,
+    name: c.name || c.label || String(c.id),
+    service: c.service,
+    status: c.status === 'paused' ? 'paused' : 'active',
+    busy: Boolean(
+      state.tokens.find(
+        (t) => t.org_id === orgId && String(t.counter) === String(c.id) && (t.status === 'called' || t.status === 'serving')
+      )
+    ),
+  }));
+}
+
+export function mockUpdateCounter(orgId, counterId, updates) {
+  const state = readState();
+  const list = state.counters?.[orgId] || [];
+  const idx = list.findIndex((c) => String(c.id) === String(counterId));
+  if (idx === -1) {
+    throw { error: 'Counter not found', code: 'COUNTER_NOT_FOUND' };
+  }
+  const updated = {
+    ...list[idx],
+    ...(updates.name !== undefined ? { name: updates.name, label: updates.name } : {}),
+    ...(updates.service !== undefined ? { service: updates.service } : {}),
+    ...(updates.status !== undefined ? { status: updates.status } : {}),
+  };
+  const nextList = list.map((c, i) => (i === idx ? updated : c));
+  writeState({ ...state, counters: { ...state.counters, [orgId]: nextList } }, orgId, updated.service);
   return {
-    qr_token: 'QS1:demo-mumbai',
-    expires_in: 60,
+    id: String(updated.id),
+    org_id: orgId,
+    name: updated.name || updated.label || String(updated.id),
+    service: updated.service,
+    status: updated.status === 'paused' ? 'paused' : 'active',
+    busy: false,
   };
 }
 
@@ -966,15 +1153,16 @@ export function mockGetOrgCheckInInfo(orgId) {
 
 export function mockLookupBranchByQr({ qr_token }) {
   const trimmed = String(qr_token || '').trim();
-  if (!trimmed.startsWith('QS1:') || trimmed === 'QS1:bad') {
-    throw { error: 'Scan this QR inside QueueSmart. Invalid entrance QR code.', code: 'INVALID_QR' };
+  if (!trimmed || !trimmed.includes('.') || trimmed === 'bad.qr') {
+    throw { error: 'Invalid entrance QR code.', code: 'QR_INVALID' };
   }
-  if (trimmed === 'QS1:demo-expired') {
-    throw { error: 'QR expired', code: 'EXPIRED_QR' };
+  if (!mockQrEnabled) {
+    throw { error: 'Entrance QR check-in is temporarily paused by the branch manager.', code: 'QR_PAUSED' };
   }
   return {
     ...mockGetOrgCheckInInfo(seedData.orgs[0].id),
-    verified_qr_token: trimmed,
+    qr_enabled: true,
+    presence: 'verified',
   };
 }
 

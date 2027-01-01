@@ -1,13 +1,30 @@
 import { useEffect, useState } from 'react';
-import { ArrowRight, Check, Clock, SkipForward, UserCheck } from 'lucide-react';
+import {
+  ArrowRight,
+  BellRing,
+  Check,
+  Clock,
+  MapPinOff,
+  SkipForward,
+  UserCheck,
+} from 'lucide-react';
 import { GRACE_SECONDS } from '../config';
 import {
   formatCounterLabel,
   formatMinutesSince,
   formatTokenNumber,
   getServiceLabel,
+  maskEmail,
 } from '../utils/formatters';
 import { StatusBadge } from './StatusBadge';
+
+function getCustomerLabel(token) {
+  if (!token) return 'Customer';
+  if (token.customer_label) return token.customer_label;
+  if (token.display_name) return token.display_name;
+  if (token.user_email) return maskEmail(token.user_email);
+  return 'Customer';
+}
 
 export function CounterPanel({
   counter,
@@ -15,6 +32,7 @@ export function CounterPanel({
   nextWaitingToken,
   actionLoading = '',
   onCallNext,
+  onRecall,
   onSkip,
   onComplete,
 }) {
@@ -41,7 +59,9 @@ export function CounterPanel({
   const hasActive = Boolean(
     activeToken && (activeToken.status === 'called' || activeToken.status === 'serving')
   );
-  const canCallNext = !hasActive && counter.status !== 'closed';
+  const isPaused = counter.status === 'paused' || counter.status === 'closed';
+  const canCallNext = !hasActive && !isPaused;
+  const canRecall = Boolean(activeToken && activeToken.status === 'called');
   const canSkip = Boolean(activeToken && activeToken.status === 'called');
   const canComplete = hasActive;
   const busy = Boolean(actionLoading);
@@ -63,9 +83,11 @@ export function CounterPanel({
             No customer currently at {formatCounterLabel(counter)}
           </h2>
           <p className="font-body text-body-md text-muted">
-            {nextWaitingToken
-              ? `Token ${formatTokenNumber(nextWaitingToken)} (${nextWaitingToken.user_email}) is next in line.`
-              : `No customers waiting for ${getServiceLabel(counter.service)}.`}
+            {isPaused
+              ? 'This counter is paused by the branch manager.'
+              : nextWaitingToken
+                ? `Token ${formatTokenNumber(nextWaitingToken)} (${getCustomerLabel(nextWaitingToken)}) is next in line.`
+                : `No customers waiting for ${getServiceLabel(counter.service)}.`}
           </p>
         </div>
 
@@ -109,11 +131,17 @@ export function CounterPanel({
   return (
     <article className="bg-surface border border-border rounded-lg p-xl shadow-sm flex flex-col gap-lg">
       <header className="flex flex-wrap items-center justify-between gap-md">
-        <div className="flex items-center gap-sm">
+        <div className="flex flex-wrap items-center gap-sm">
           <span className="font-label text-label-lg text-muted">
             {formatCounterLabel(counter)} · Now serving
           </span>
           <StatusBadge status={activeToken.status} />
+          {activeToken.presence === 'unverified' && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-warning/15 border border-warning/30 text-warning font-label text-xs">
+              <MapPinOff className="w-3.5 h-3.5" aria-hidden="true" />
+              Location unverified
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-sm">
           {activeToken.status === 'called' && (
@@ -142,7 +170,7 @@ export function CounterPanel({
             {formatTokenNumber(activeToken)}
           </p>
           <p className="font-headline text-headline-md text-on-surface mt-xs truncate">
-            {activeToken.user_email}
+            {getCustomerLabel(activeToken)}
           </p>
         </div>
         <div className="flex flex-col sm:items-end gap-xs">
@@ -164,6 +192,18 @@ export function CounterPanel({
         >
           <ArrowRight className="w-5 h-5" aria-hidden="true" />
           <span className="font-label text-label-lg">Call Next</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onRecall}
+          disabled={!canRecall || busy}
+          className="inline-flex items-center justify-center gap-xs h-[44px] px-md rounded-md bg-surface text-on-surface border border-border hover:bg-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 transition-colors duration-state-change disabled:bg-disabled disabled:text-on-disabled disabled:cursor-not-allowed"
+        >
+          <BellRing className="w-4 h-4" aria-hidden="true" />
+          <span className="font-label text-label-md">
+            {actionLoading === 'recall' ? 'Recalling...' : 'Recall'}
+          </span>
         </button>
 
         <button

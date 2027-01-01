@@ -1,11 +1,20 @@
+import { MapPinOff } from 'lucide-react';
 import {
   formatMinutesSince,
   formatTokenNumber,
   getServiceLabel,
+  maskEmail,
 } from '../utils/formatters';
 import { LiveBadge } from './LiveBadge';
 import { QueueListSkeleton } from './Skeletons';
 import { StatusBadge } from './StatusBadge';
+
+function getCustomerLabel(item) {
+  if (item?.customer_label) return item.customer_label;
+  if (item?.display_name) return item.display_name;
+  if (item?.user_email) return maskEmail(item.user_email);
+  return 'Customer';
+}
 
 export function QueueList({ tokens = [], service, loading = false }) {
   const waitingTokens = tokens
@@ -43,6 +52,7 @@ export function QueueList({ tokens = [], service, loading = false }) {
         <ul className="divide-y divide-border">
           {waitingTokens.map((item, idx) => {
             const isNext = idx === 0;
+            const unverified = item.presence === 'unverified';
             return (
               <li
                 key={item.id}
@@ -51,15 +61,23 @@ export function QueueList({ tokens = [], service, loading = false }) {
                 }`}
               >
                 <div className="min-w-0">
-                  <p className="font-label text-label-lg text-on-surface tabular-nums">
-                    {formatTokenNumber(item)}
-                  </p>
+                  <div className="flex flex-wrap items-center gap-xs">
+                    <p className="font-label text-label-lg text-on-surface tabular-nums">
+                      {formatTokenNumber(item)}
+                    </p>
+                    {unverified && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-warning/15 border border-warning/30 text-warning font-label text-xs">
+                        <MapPinOff className="w-3 h-3" aria-hidden="true" />
+                        Location unverified
+                      </span>
+                    )}
+                  </div>
                   <p
                     className={`font-body text-body-md truncate ${
                       isNext ? 'text-on-surface' : 'text-muted'
                     }`}
                   >
-                    {item.user_email} · {formatMinutesSince(item.joined_at)}
+                    {getCustomerLabel(item)} · {formatMinutesSince(item.joined_at)}
                   </p>
                 </div>
                 <StatusBadge

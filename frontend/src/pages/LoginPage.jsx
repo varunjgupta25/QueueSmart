@@ -3,8 +3,8 @@ import { Link, Navigate, useNavigate } from 'react-router-dom';
 import { requestOtp } from '../api';
 import { getErrorMessage } from '../api/errorMessages';
 import { consumeSessionExpiredMessage } from '../api/http';
-import { isProfileComplete, useAuth } from '../auth/AuthContext';
-import { isStaffPortalRole } from '../auth/ProtectedRoute';
+import { useAuth } from '../auth/AuthContext';
+import { getRoleHomePath } from '../auth/ProtectedRoute';
 import { AlertBanner } from '../components/AlertBanner';
 import { BrandMark } from '../components/BrandMark';
 import { Footer } from '../components/Footer';
@@ -21,12 +21,7 @@ export function LoginPage() {
   const navigate = useNavigate();
 
   if (isAuthenticated) {
-    const target = isStaffPortalRole(user?.role)
-      ? '/org'
-      : isProfileComplete(user)
-        ? '/user'
-        : '/user/profile';
-    return <Navigate to={target} replace />;
+    return <Navigate to={getRoleHomePath(user?.role, user)} replace />;
   }
 
   const handleSubmit = async (e) => {
@@ -127,7 +122,7 @@ export function LoginPage() {
         {/* Staff Footer Link */}
         <footer className="pt-xl pb-sm text-center flex flex-col gap-sm">
           <Link
-            to="/org/login"
+            to="/staff"
             className="inline-flex items-center justify-center min-h-[44px] px-md text-primary hover:underline rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
           >
             <span className="font-label text-label-md">Staff? Sign in here</span>

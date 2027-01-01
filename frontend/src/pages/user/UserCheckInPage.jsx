@@ -190,28 +190,16 @@ export function UserCheckInPage() {
       setFlowError('');
       setFlowErrorCode('');
 
-      if (!trimmed.startsWith('QS1:')) {
+      const cleanToken = trimmed;
+      if (!cleanToken.includes('.')) {
         setScannerOpen(false);
         setManualCode('');
-        setFlowErrorCode('NON_QUEUESMART_QR');
+        setFlowErrorCode('QR_INVALID');
         setFlowError(
           getErrorMessage(
-            { code: 'NON_QUEUESMART_QR' },
-            'Scan this QR inside QueueSmart. This code is not a valid QueueSmart entrance QR.'
+            { code: 'QR_INVALID' },
+            'Invalid entrance QR code. Scan the live rotating QR shown inside QueueSmart.'
           )
-        );
-        return;
-      }
-
-      if (!effectiveCoords) {
-        setScannerOpen(false);
-        setFlowErrorCode('GPS_REQUIRED');
-        setFlowError(
-          effectiveStatus === 'denied'
-            ? 'Location permission is denied. Enable Location for QueueSmart and retry.'
-            : effectiveStatus === 'timeout'
-              ? 'GPS request timed out before check-in. Tap Retry GPS and scan again.'
-              : 'Waiting for your GPS fix before verifying the branch radius. Allow/retry location and scan again.'
         );
         return;
       }
@@ -219,21 +207,20 @@ export function UserCheckInPage() {
       setLookingUp(true);
       try {
         const branchInfo = await lookupBranchByQr({
-          qr_token: trimmed,
-          lat: effectiveCoords.lat,
-          lng: effectiveCoords.lng,
-          accuracy: effectiveAccuracy,
+          qr_token: cleanToken,
+          ...(effectiveCoords ? { lat: effectiveCoords.lat, lng: effectiveCoords.lng } : {}),
+          ...(typeof effectiveAccuracy === 'number' ? { accuracy_m: effectiveAccuracy } : {}),
         });
         setScannerOpen(false);
         setScannedBranch(branchInfo);
-        setVerifiedQrToken(branchInfo.verified_qr_token || trimmed);
-        setVerifiedCoords(effectiveCoords);
+        setVerifiedQrToken(cleanToken);
+        setVerifiedCoords(effectiveCoords || null);
         setManualCode('');
       } catch (err) {
         const code = err?.code || '';
         setFlowErrorCode(code);
         setScannerOpen(false);
-        if (code === 'INVALID_QR' || code === 'EXPIRED_QR') {
+        if (code === 'QR_INVALID' || code === 'QR_EXPIRED') {
           setManualCode('');
         }
         setFlowError(getErrorMessage(err, 'Could not verify entrance QR. Try scanning again.'));
@@ -241,13 +228,13 @@ export function UserCheckInPage() {
         setLookingUp(false);
       }
     },
-    [effectiveCoords, effectiveAccuracy, effectiveStatus, lookingUp]
+    [effectiveCoords, effectiveAccuracy, lookingUp]
   );
 
   const handleJoinService = useCallback(
     async (serviceKey) => {
       const activeCoords = effectiveCoords || verifiedCoords;
-      if (!scannedBranch || !verifiedQrToken || !activeCoords || joiningService) return;
+      if (!scannedBranch || !verifiedQrToken || joiningService) return;
       unlockAlertAudio();
       setJoiningService(serviceKey);
       setFlowError('');
@@ -257,9 +244,8 @@ export function UserCheckInPage() {
         await joinQueue({
           org_id: scannedBranch.org_id,
           service: serviceKey,
-          lat: activeCoords.lat,
-          lng: activeCoords.lng,
-          accuracy: effectiveAccuracy,
+          ...(activeCoords ? { lat: activeCoords.lat, lng: activeCoords.lng } : {}),
+          ...(typeof effectiveAccuracy === 'number' ? { accuracy_m: effectiveAccuracy } : {}),
           qr_token: verifiedQrToken,
         });
         navigate('/user/token', { replace: true });
@@ -501,7 +487,7 @@ export function UserCheckInPage() {
                       Scan branch entrance QR
                     </h2>
                     <p className="font-body text-body-md text-muted mt-xs">
-                      Scan the QueueSmart QS1 code at the entrance to check live counters within 25m.
+                      Scan the rotating entrance QR at the branch to view live counters and join immediately.
                     </p>
                   </div>
 
@@ -526,7 +512,9 @@ export function UserCheckInPage() {
                             {flowErrorCode === 'OUT_OF_RANGE' ? 'Recheck location' : 'Retry GPS'}
                           </span>
                         </button>
-                      ) : flowErrorCode === 'INVALID_QR' ||
+                      ) : flowErrorCode === 'QR_INVALID' ||
+                        flowErrorCode === 'QR_EXPIRED' ||
+                        flowErrorCode === 'INVALID_QR' ||
                         flowErrorCode === 'EXPIRED_QR' ||
                         flowErrorCode === 'NON_QUEUESMART_QR' ? (
                         <button
@@ -563,7 +551,7 @@ export function UserCheckInPage() {
                       <input
                         id="manual-qr-code"
                         type="text"
-                        placeholder="QS1:..."
+                        placeholder="Paste entrance QR code"
                         value={manualCode}
                         onChange={(e) => {
                           setManualCode(e.target.value);
@@ -619,7 +607,10 @@ export function UserCheckInPage() {
                     title="Could not join queue"
                     message={flowError}
                     action={
-                      flowErrorCode === 'INVALID_QR' || flowErrorCode === 'EXPIRED_QR' ? (
+                      flowErrorCode === 'QR_INVALID' ||
+                      flowErrorCode === 'QR_EXPIRED' ||
+                      flowErrorCode === 'INVALID_QR' ||
+                      flowErrorCode === 'EXPIRED_QR' ? (
                         <button
                           type="button"
                           onClick={() => handleResetToScanner(true)}

@@ -7,7 +7,7 @@ const USER_KEY = 'queuesmart_user';
 const TAB_TOKEN_KEY = 'queuesmart_tab_token';
 const TAB_USER_KEY = 'queuesmart_tab_user';
 const PENDING_EMAIL_KEY = 'queuesmart_pending_email';
-const USER_PROFILES_KEY = 'queuesmart_user_profiles_v1';
+const USER_PROFILES_KEY = 'queuesmart_user_profiles_v2';
 
 function readProfilesMap() {
   try {
@@ -25,7 +25,7 @@ export function readSavedProfileForEmail(email) {
   const map = readProfilesMap();
   const profile = map[key];
   if (!profile || typeof profile !== 'object') return null;
-  if (!profile.full_name || !profile.phone_number || !profile.age) return null;
+  if (!profile.display_name || String(profile.display_name).trim().length < 2) return null;
   return profile;
 }
 
@@ -35,10 +35,9 @@ export function saveProfileForEmail(email, profile) {
   try {
     const map = readProfilesMap();
     map[key] = {
-      full_name: String(profile.full_name || '').trim(),
-      phone_number: String(profile.phone_number || '').trim(),
-      age: Number(profile.age),
-      updated_at: new Date().toISOString(),
+      display_name: String(profile.display_name || '').trim(),
+      consent_at: profile.consent_at || new Date().toISOString(),
+      consent_version: profile.consent_version || '2026-12-27',
     };
     localStorage.setItem(USER_PROFILES_KEY, JSON.stringify(map));
   } catch {
@@ -48,14 +47,8 @@ export function saveProfileForEmail(email, profile) {
 
 export function isProfileComplete(user) {
   if (!user) return false;
-  if (user.role === 'staff' || user.role === 'admin') return true;
-  if (
-    user.full_name &&
-    String(user.full_name).trim().length >= 2 &&
-    user.phone_number &&
-    String(user.phone_number).trim().length >= 7 &&
-    Number(user.age) >= 1
-  ) {
+  if (user.role !== 'user') return true;
+  if (user.display_name && String(user.display_name).trim().length >= 2 && user.consent_at) {
     return true;
   }
   return Boolean(readSavedProfileForEmail(user.email));
@@ -63,8 +56,9 @@ export function isProfileComplete(user) {
 
 function hydrateUserWithProfile(user) {
   if (!user || !user.email) return user;
-  if (user.role === 'staff' || user.role === 'admin') return user;
-  if (user.full_name && user.phone_number && user.age) {
+  if (user.role !== 'user') return user;
+  if (user.display_name && user.consent_at) {
+    saveProfileForEmail(user.email, user);
     return { ...user, profile_completed: true };
   }
   const saved = readSavedProfileForEmail(user.email);
@@ -131,9 +125,12 @@ export function AuthProvider({ children }) {
   }, []);
 
   const login = useCallback((authPayload) => {
-    const { token, user } = authPayload || {};
+    const { token, user, home_path } = authPayload || {};
     if (!token || !user) return;
-    const hydratedUser = hydrateUserWithProfile(user);
+    const hydratedUser = hydrateUserWithProfile({
+      ...user,
+      ...(home_path ? { home_path } : {}),
+    });
     setAuth({ token, user: hydratedUser });
     setPendingEmailState('');
     try {
@@ -150,12 +147,15 @@ export function AuthProvider({ children }) {
   const updateProfile = useCallback((profile) => {
     setAuth((prev) => {
       if (!prev?.user) return prev;
-      saveProfileForEmail(prev.user.email, profile);
+      const savedPayload = {
+        display_name: String(profile.display_name || '').trim(),
+        consent_at: profile.consent_at || new Date().toISOString(),
+        consent_version: profile.consent_version || '2026-12-27',
+      };
+      saveProfileForEmail(prev.user.email, savedPayload);
       const nextUser = {
         ...prev.user,
-        full_name: String(profile.full_name || '').trim(),
-        phone_number: String(profile.phone_number || '').trim(),
-        age: Number(profile.age),
+        ...savedPayload,
         profile_completed: true,
       };
       try {

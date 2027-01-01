@@ -8,6 +8,7 @@ import {
   getOrgQueue,
   getOrgs,
   getServiceCatalog,
+  recallToken,
   skipToken,
   subscribeEvents,
   subscribeQueue,
@@ -17,6 +18,7 @@ import { useAuth } from '../../auth/AuthContext';
 import { AlertBanner } from '../../components/AlertBanner';
 import { ConnectionBadge } from '../../components/ConnectionBadge';
 import { CounterPanel } from '../../components/CounterPanel';
+import { CounterQrCard } from '../../components/CounterQrCard';
 import { Footer } from '../../components/Footer';
 import { Navbar } from '../../components/Navbar';
 import { QueueList } from '../../components/QueueList';
@@ -27,11 +29,16 @@ import { formatCounterLabel, formatTokenNumber, getServiceLabel } from '../../ut
 
 const COUNTER_STORAGE_KEY = 'queuesmart_staff_counter_id';
 
-export const STAFF_NAV_LINKS = [
-  { to: '/org/dashboard', label: 'Dashboard' },
-  { to: '/org/counter', label: 'Counter' },
-  { to: '/org/entrance-qr', label: 'Entrance QR' },
-];
+export function getStaffNavLinks(role) {
+  if (role === 'manager' || role === 'admin') {
+    return [
+      { to: '/manager', label: 'Dashboard', end: true },
+      { to: '/counter', label: 'Counter' },
+      { to: '/manager/entrance-qr', label: 'Entrance QR' },
+    ];
+  }
+  return [{ to: '/counter', label: 'Counter' }];
+}
 
 export function OrgCounterPage() {
   const { user, logout } = useAuth();
@@ -129,6 +136,22 @@ export function OrgCounterPage() {
     [showToast]
   );
 
+  const selectedCounter =
+    counters.find((c) => String(c.id) === String(selectedCounterId)) || null;
+  const selectedService = selectedCounter?.service || '';
+
+  const refreshQueueSnapshot = useCallback((orgId, service) => {
+    if (!orgId || !service) return Promise.resolve();
+    return getOrgQueue(orgId, service)
+      .then((tokens) => {
+        setQueueTokens(Array.isArray(tokens) ? tokens : []);
+      })
+      .catch(() => {})
+      .finally(() => {
+        setLoadingQueue(false);
+      });
+  }, []);
+
   const refreshCounterWorkspace = useCallback(async () => {
     if (!selectedOrgId) return;
     await loadCountersForOrg(selectedOrgId);
@@ -157,27 +180,6 @@ export function OrgCounterPage() {
     });
     return undefined;
   }, [selectedOrgId, loadCountersForOrg, setLastSyncedAt]);
-
-  const selectedCounter =
-    counters.find((c) => String(c.id) === String(selectedCounterId)) || null;
-  const selectedService = selectedCounter?.service || '';
-
-  const refreshQueueSnapshot = useCallback(
-    (orgId, service) => {
-      if (!orgId || !service) return Promise.resolve();
-      return getOrgQueue(orgId, service)
-        .then((tokens) => {
-          setQueueTokens(Array.isArray(tokens) ? tokens : []);
-        })
-        .catch(() => {
-          // Keep existing tokens if background snapshot fails
-        })
-        .finally(() => {
-          setLoadingQueue(false);
-        });
-    },
-    []
-  );
 
   useEffect(() => {
     if (!selectedOrgId) return undefined;
@@ -288,6 +290,13 @@ export function OrgCounterPage() {
       );
     });
 
+  const handleRecall = () =>
+    runCounterAction('recall', async () => {
+      const label = activeToken ? formatTokenNumber(activeToken) : '';
+      await recallToken(selectedCounter.id, selectedOrgId);
+      showToast('info', `Recalled token ${label} at ${formatCounterLabel(selectedCounter)}.`);
+    });
+
   const handleSkip = () =>
     runCounterAction('skip', async () => {
       const label = activeToken ? formatTokenNumber(activeToken) : '';
@@ -317,7 +326,7 @@ export function OrgCounterPage() {
 
   const handleLogout = () => {
     logout();
-    navigate('/org/login', { replace: true });
+    navigate('/staff', { replace: true });
   };
 
   return (
@@ -325,9 +334,9 @@ export function OrgCounterPage() {
       <Navbar
         user={user}
         onLogout={handleLogout}
-        subtitle="QueueSmart Staff Portal"
+        subtitle="QueueSmart Counter"
         desktop
-        navLinks={STAFF_NAV_LINKS}
+        navLinks={getStaffNavLinks(user?.role)}
       />
 
       {toast && (
@@ -340,21 +349,21 @@ export function OrgCounterPage() {
         </div>
       )}
 
-      <main className="flex-1 w-full max-w-[1280px] mx-auto px-xl py-xl flex flex-col gap-lg">
+      <main className="flex-1 w-full max-w-[1280px] mx-auto px-md sm:px-xl py-xl flex flex-col gap-lg">
         <section
-          aria-label="Counter configuration"
+          aria-label="Select Counter"
           className="bg-surface border border-border rounded-lg p-lg shadow-sm flex flex-wrap items-end justify-between gap-md"
         >
           <div className="flex flex-wrap items-end gap-md">
-            <label className="flex flex-col gap-xs min-w-[260px]" htmlFor="staff-branch-select">
+            <label className="flex flex-col gap-xs min-w-[240px]" htmlFor="staff-branch-select">
               <span className="font-label text-label-md text-on-surface">Branch</span>
               <select
                 id="staff-branch-select"
                 name="org_id"
                 value={selectedOrgId}
                 onChange={(e) => setSelectedOrgId(e.target.value)}
-                disabled={loadingInit}
-                className="h-[44px] px-md rounded-md bg-surface border border-border text-body-md font-medium text-on-surface focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none"
+                disabled={loadingInit || orgs.length <= 1}
+                className="h-[44px] px-md rounded-md bg-surface border border-border text-body-md font-medium text-on-surface focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none disabled:bg-background"
               >
                 {orgs.map((org) => (
                   <option key={org.id} value={org.id}>
@@ -365,7 +374,7 @@ export function OrgCounterPage() {
             </label>
 
             <label className="flex flex-col gap-xs min-w-[260px]" htmlFor="staff-counter-select">
-              <span className="font-label text-label-md text-on-surface">Counter</span>
+              <span className="font-label text-label-md text-on-surface">Select Counter</span>
               <select
                 id="staff-counter-select"
                 name="counter_id"
@@ -414,30 +423,35 @@ export function OrgCounterPage() {
               No counters configured
             </h1>
             <p className="font-body text-body-md text-muted mt-xs">
-              Select a branch with active counters to manage the queue.
+              Ask your branch manager to add an active counter to begin serving tokens.
             </p>
           </div>
         ) : (
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-lg items-start">
-            <section aria-label="Active counter controls" className="lg:col-span-2">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-lg items-start">
+            <section aria-label="Active counter controls" className="lg:col-span-5">
               <CounterPanel
                 counter={selectedCounter}
                 activeToken={activeToken}
                 nextWaitingToken={nextWaitingToken}
                 actionLoading={actionLoading}
                 onCallNext={handleCallNext}
+                onRecall={handleRecall}
                 onSkip={handleSkip}
                 onComplete={handleComplete}
               />
             </section>
 
-            <aside aria-label="Waiting queue list">
+            <section aria-label="Waiting queue list" className="lg:col-span-4">
               <QueueList
                 tokens={queueTokens}
                 service={selectedService}
                 loading={loadingQueue}
               />
-            </aside>
+            </section>
+
+            <div className="lg:col-span-3">
+              <CounterQrCard counterId={selectedCounterId} />
+            </div>
           </div>
         )}
       </main>
