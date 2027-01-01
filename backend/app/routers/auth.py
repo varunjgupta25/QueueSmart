@@ -14,7 +14,11 @@ from app.schemas import (
 )
 from app.security import create_access_token
 from app.services.otp_service import OtpService
-from app.services.staff_auth import get_demo_org_id, resolve_staff_login
+from app.services.staff_auth import (
+    get_demo_org_id,
+    home_path_for_role,
+    resolve_staff_login,
+)
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -30,17 +34,21 @@ def _issue_auth_response(user: dict, *, include_staff_fields: bool) -> AuthRespo
     token = create_access_token(
         email=user["email"],
         role=role,
-        org_id=org_id,
+        org_id=org_id if role in ("staff", "manager") else None,
         is_demo=is_demo,
     )
     return AuthResponse(
         token=token,
+        home_path=home_path_for_role(role),
         user=UserResponse(
             email=user["email"],
             role=role,
             strikes=int(user.get("strikes", 0)),
-            org_id=org_id if include_staff_fields else None,
+            org_id=org_id if (include_staff_fields and role in ("staff", "manager")) else None,
             is_demo=is_demo if include_staff_fields else None,
+            display_name=user.get("display_name"),
+            consent_at=user.get("consent_at"),
+            consent_version=user.get("consent_version"),
         ),
     )
 
@@ -53,7 +61,7 @@ def request_otp(
 ) -> OkResponse:
     if body.portal == "staff":
         resolve_staff_login(repo, str(body.email), strict_portal=True)
-    # Plain def runs in FastAPI's threadpool so synchronous SMTP never blocks the event loop.
+    # Plain def runs in FastAPI's threadpool so synchronous delivery never blocks the event loop.
     service.request_otp(str(body.email))
     return OkResponse(ok=True)
 
@@ -68,7 +76,7 @@ def verify_otp(
     user = service.verify_otp(str(body.email), body.otp, strict_staff=strict_staff)
     if user.get("is_demo"):
         queue_engine.ensure_demo_sandbox(repo, org_id=user.get("org_id"))
-    include_staff_fields = strict_staff or user["role"] in ("staff", "admin")
+    include_staff_fields = strict_staff or user["role"] in ("staff", "manager", "super_admin")
     return _issue_auth_response(user, include_staff_fields=include_staff_fields)
 
 

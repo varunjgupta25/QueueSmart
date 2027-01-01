@@ -7,7 +7,7 @@ from app.deps import get_repo
 from app.realtime.manager import manager
 from app.repo import QueueRepository
 from app.security import decode_access_token
-from app.services.staff_auth import resolve_effective_access
+from app.services.staff_auth import resolve_principal
 
 router = APIRouter()
 
@@ -58,24 +58,21 @@ async def organization_websocket(
 
     try:
         payload = decode_access_token(token)
-        email = payload["email"]
-        stored = repo.get_user(email)
-        access = resolve_effective_access(
+        principal = resolve_principal(
             repo,
-            email,
-            stored_user=stored,
-            jwt_role=str(payload["role"]),
-            jwt_org_id=payload.get("org_id"),
+            payload["email"],
+            jwt_role=str(payload.get("role") or "user"),
             jwt_is_demo=bool(payload.get("is_demo", False)),
         )
-        role = access["role"]
-        scoped_org = access.get("org_id")
+        email = principal["email"]
+        role = principal["role"]
+        scoped_org = principal.get("org_id")
     except Exception:
         await websocket.accept()
         await websocket.close(code=4401)
         return
 
-    if role == "staff" and scoped_org and str(scoped_org) != str(org_id):
+    if role in ("staff", "manager") and str(scoped_org or "") != str(org_id):
         await websocket.accept()
         await websocket.close(code=4403)
         return
@@ -96,7 +93,6 @@ async def organization_websocket(
             if (text is not None and len(text) > _MAX_CLIENT_MSG_BYTES) or (
                 raw_bytes is not None and len(raw_bytes) > _MAX_CLIENT_MSG_BYTES
             ):
-                # Ignore oversized client frames without acting on them.
                 continue
     except WebSocketDisconnect:
         pass

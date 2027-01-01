@@ -10,8 +10,17 @@ from typing import Any
 import jwt
 from jwt import PyJWTError
 
-from app.config import get_settings, require_jwt_secret
+from app.config import (
+    QR_GRACE_SECONDS,
+    QR_ROTATION_SECONDS,
+    STAFF_JWT_EXPIRE_MINUTES,
+    SUPER_ADMIN_JWT_EXPIRE_MINUTES,
+    get_settings,
+    require_jwt_secret,
+)
 from app.errors import ApiError
+
+VALID_ROLES = frozenset({"user", "staff", "manager", "super_admin", "admin"})
 
 
 def generate_otp() -> str:
@@ -34,6 +43,15 @@ def verify_otp_hash(
     return hmac.compare_digest(expected_hash, candidate)
 
 
+def default_jwt_expire_minutes(role: str) -> int:
+    normalized = role.strip().lower()
+    if normalized == "super_admin":
+        return SUPER_ADMIN_JWT_EXPIRE_MINUTES
+    if normalized in ("staff", "manager", "admin"):
+        return STAFF_JWT_EXPIRE_MINUTES
+    return int(get_settings().jwt_expire_minutes)
+
+
 def create_access_token(
     email: str,
     role: str,
@@ -44,25 +62,38 @@ def create_access_token(
     org_id: str | None = None,
     is_demo: bool = False,
 ) -> str:
-    """Issue an HS256 JWT containing sub, email, role, org_id, is_demo, and UTC exp claims."""
+    """Issue an HS256 JWT containing sub, email, role, org_id, is_demo, iat, and exp."""
     settings = get_settings()
     signing_key = secret if secret is not None else require_jwt_secret()
     if not signing_key.strip():
         raise RuntimeError("JWT_SECRET must be set and non-empty.")
 
     normalized_email = email.strip().lower()
+    normalized_role = "manager" if role.strip().lower() == "admin" else role.strip().lower()
+    if normalized_role not in ("user", "staff", "manager", "super_admin"):
+        raise ValueError(f"Unsupported role '{role}'.")
+
     issued_at = now or datetime.now(timezone.utc)
+    if issued_at.tzinfo is None:
+        issued_at = issued_at.replace(tzinfo=timezone.utc)
+    else:
+        issued_at = issued_at.astimezone(timezone.utc)
+
     ttl_minutes = (
-        expires_minutes if expires_minutes is not None else settings.jwt_expire_minutes
+        expires_minutes
+        if expires_minutes is not None
+        else default_jwt_expire_minutes(normalized_role)
     )
     payload: dict[str, Any] = {
         "sub": normalized_email,
         "email": normalized_email,
-        "role": role,
-        "org_id": org_id,
+        "role": normalized_role,
         "is_demo": bool(is_demo),
+        "iat": issued_at,
         "exp": issued_at + timedelta(minutes=ttl_minutes),
     }
+    if normalized_role in ("staff", "manager") and org_id:
+        payload["org_id"] = str(org_id)
     return jwt.encode(payload, signing_key, algorithm=settings.jwt_algorithm)
 
 
@@ -75,7 +106,7 @@ def decode_access_token(token: str, secret: str | None = None) -> dict[str, Any]
             token,
             signing_key,
             algorithms=[settings.jwt_algorithm],
-            options={"require": ["email", "role", "exp"]},
+            options={"require": ["sub", "role", "exp"]},
         )
     except PyJWTError as exc:
         raise ApiError(
@@ -84,14 +115,16 @@ def decode_access_token(token: str, secret: str | None = None) -> dict[str, Any]
             message="Invalid or expired authentication token.",
         ) from exc
 
-    email = payload.get("email")
-    role = payload.get("role")
-    if not isinstance(email, str) or not email.strip() or role not in ("user", "staff", "admin"):
+    email = payload.get("email") or payload.get("sub")
+    role = str(payload.get("role") or "").strip().lower()
+    if not isinstance(email, str) or not email.strip() or role not in VALID_ROLES:
         raise ApiError(
             status_code=401,
             code="UNAUTHORIZED",
             message="Invalid authentication token claims.",
         )
+    payload["email"] = email.strip().lower()
+    payload["sub"] = payload["email"]
     return payload
 
 
@@ -116,96 +149,100 @@ def _b64url_decode(encoded: str) -> bytes:
     return base64.urlsafe_b64decode((encoded + padding).encode("ascii"))
 
 
-def create_qr_token(
+def create_entrance_qr_token(
     org_id: str,
-    expires_at_ts: int,
-    secret: str | None = None,
+    qr_version: int,
+    src: str,
+    iat_ts: int,
     *,
-    lat: float | None = None,
-    lng: float | None = None,
-    radius_m: float | None = None,
+    secret: str | None = None,
     nonce: str | None = None,
-    parent_nonce: str | None = None,
-    issued_at_ts: int | None = None,
-    kind: str = "entrance",
 ) -> str:
-    """Mint an HMAC-SHA256 signed `QS1:` QR payload bound to branch coordinates, radius, and nonce."""
-    settings = get_settings()
+    """Create stateless rotating QR: base64url(payload).base64url(HMAC_SHA256(secret, payload))."""
     signing_key = _get_qr_signing_secret(secret).encode("utf-8")
-    exp_ts = int(expires_at_ts)
-    iat_ts = int(issued_at_ts if issued_at_ts is not None else exp_ts - int(settings.qr_ttl_seconds))
     raw_payload: dict[str, Any] = {
-        "org_id": str(org_id),
-        "nonce": nonce or secrets.token_hex(8),
-        "kind": kind,
-        "iat": iat_ts,
-        "exp": exp_ts,
+        "v": 1,
+        "org": str(org_id),
+        "ver": int(qr_version),
+        "iat": int(iat_ts),
+        "src": str(src),
+        "n": nonce or secrets.token_hex(8),
     }
-    if parent_nonce:
-        raw_payload["parent_nonce"] = str(parent_nonce)
-    if lat is not None:
-        raw_payload["lat"] = float(lat)
-    if lng is not None:
-        raw_payload["lng"] = float(lng)
-    if radius_m is not None:
-        raw_payload["radius_m"] = float(radius_m)
-
     canonical = json.dumps(raw_payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     b64_payload = _b64url_encode(canonical)
-    sig = hmac.new(signing_key, f"QS1:{b64_payload}".encode("utf-8"), hashlib.sha256).hexdigest()[:32]
-    return f"QS1:{b64_payload}.{sig}"
+    sig_digest = hmac.new(signing_key, canonical, hashlib.sha256).digest()
+    b64_sig = _b64url_encode(sig_digest)
+    return f"{b64_payload}.{b64_sig}"
 
 
-def verify_qr_token(
-    org_id: str | None,
+def verify_entrance_qr_token(
     qr_token: str,
     now_ts: int,
+    *,
+    org_id: str | None = None,
     secret: str | None = None,
+    rotation_seconds: int | None = None,
     grace_seconds: int | None = None,
 ) -> dict[str, Any]:
-    """Validate `QS1:` QR signature (constant-time), branch binding, and expiry + grace window."""
+    """Verify HMAC signature, payload schema, and server-time validity window (30s + 10s grace)."""
     cleaned = (qr_token or "").strip()
-    if not cleaned.startswith("QS1:"):
-        raise ApiError(
-            403,
-            "INVALID_QR",
-            "Scan this QR inside QueueSmart. Invalid entrance QR code.",
-        )
+    if not cleaned or cleaned.startswith("QS1:"):
+        raise ApiError(403, "QR_INVALID", "Invalid entrance QR code.")
 
-    body = cleaned[4:]
-    parts = body.split(".")
+    parts = cleaned.split(".")
     if len(parts) != 2 or not parts[0] or not parts[1]:
-        raise ApiError(403, "INVALID_QR", "Invalid entrance QR code.")
+        raise ApiError(403, "QR_INVALID", "Invalid entrance QR code.")
 
     b64_payload, provided_sig = parts
-    signing_key = _get_qr_signing_secret(secret).encode("utf-8")
-    expected_sig = hmac.new(
-        signing_key, f"QS1:{b64_payload}".encode("utf-8"), hashlib.sha256
-    ).hexdigest()[:32]
+    try:
+        payload_bytes = _b64url_decode(b64_payload)
+    except Exception as exc:
+        raise ApiError(403, "QR_INVALID", "Invalid entrance QR code.") from exc
 
+    signing_key = _get_qr_signing_secret(secret).encode("utf-8")
+    expected_sig = _b64url_encode(
+        hmac.new(signing_key, payload_bytes, hashlib.sha256).digest()
+    )
     if not hmac.compare_digest(expected_sig, provided_sig):
-        raise ApiError(403, "INVALID_QR", "Invalid entrance QR code.")
+        raise ApiError(403, "QR_INVALID", "Invalid entrance QR code.")
 
     try:
-        payload = json.loads(_b64url_decode(b64_payload).decode("utf-8"))
+        payload = json.loads(payload_bytes.decode("utf-8"))
     except Exception as exc:
-        raise ApiError(403, "INVALID_QR", "Invalid entrance QR code.") from exc
+        raise ApiError(403, "QR_INVALID", "Invalid entrance QR code.") from exc
 
-    if not isinstance(payload, dict) or not payload.get("org_id") or "exp" not in payload:
-        raise ApiError(403, "INVALID_QR", "Invalid entrance QR code.")
+    if (
+        not isinstance(payload, dict)
+        or payload.get("v") != 1
+        or not isinstance(payload.get("org"), str)
+        or not payload["org"].strip()
+        or not isinstance(payload.get("ver"), int)
+        or not isinstance(payload.get("iat"), int)
+        or not isinstance(payload.get("src"), str)
+        or not payload["src"].strip()
+        or not isinstance(payload.get("n"), str)
+        or not payload["n"].strip()
+    ):
+        raise ApiError(403, "QR_INVALID", "Invalid entrance QR code.")
 
-    if org_id is not None and str(payload["org_id"]) != str(org_id):
-        raise ApiError(403, "INVALID_QR", "Invalid entrance QR code.")
+    if org_id is not None and payload["org"] != str(org_id):
+        raise ApiError(403, "QR_INVALID", "Invalid entrance QR code.")
 
-    settings = get_settings()
-    effective_grace = int(
-        grace_seconds if grace_seconds is not None else settings.qr_grace_seconds
-    )
-    exp_ts = int(payload["exp"])
-    if now_ts >= exp_ts + max(0, effective_grace):
-        raise ApiError(403, "EXPIRED_QR", "Entrance QR code has expired. Please scan again.")
+    rot = int(rotation_seconds if rotation_seconds is not None else QR_ROTATION_SECONDS)
+    grace = int(grace_seconds if grace_seconds is not None else QR_GRACE_SECONDS)
+    iat = int(payload["iat"])
+    age = int(now_ts) - iat
+    if age < -5:
+        raise ApiError(403, "QR_INVALID", "Invalid entrance QR code.")
+    if age > rot + max(0, grace):
+        raise ApiError(
+            403,
+            "QR_EXPIRED",
+            "Entrance QR code has expired. Please scan the live display again.",
+        )
 
     return {
         **payload,
-        "in_grace": now_ts >= exp_ts,
+        "org_id": payload["org"],
+        "in_grace": age > rot,
     }

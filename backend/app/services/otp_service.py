@@ -153,8 +153,16 @@ class OtpService:
                 normalized,
                 strict_portal=strict_staff,
             )
+            if access["role"] == "super_admin":
+                return {
+                    "email": normalized,
+                    "role": "super_admin",
+                    "org_id": None,
+                    "is_demo": False,
+                    "strikes": 0,
+                }
             user = self._repo.get_or_create_user(normalized, default_role="user")
-            persisted_role = "staff" if access["role"] in ("staff", "admin") else "user"
+            persisted_role = "staff" if access["role"] in ("staff", "manager", "admin") else "user"
             if user.get("role") != persisted_role:
                 user = self._repo.upsert_user({**user, "role": persisted_role})
             return {

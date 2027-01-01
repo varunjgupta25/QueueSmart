@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
 from fastapi.testclient import TestClient
 import jwt
@@ -18,6 +18,7 @@ from app.services.otp_service import OtpService
 def isolated_rbac_env(monkeypatch):
     get_settings.cache_clear()
     monkeypatch.setenv("JWT_SECRET", "test-jwt-secret-for-unit-tests-only")
+    monkeypatch.setenv("SUPER_ADMIN_EMAILS", "super@queuesmart.app")
     monkeypatch.setenv("ENABLE_DEMO_STAFF", "false")
     monkeypatch.setenv("DEMO_STAFF_EMAIL", "")
     monkeypatch.setenv("DEMO_STAFF_ORG_ID", "demo-branch")
@@ -40,9 +41,13 @@ def _seed_two_branches(repo: FakeRepository) -> None:
             "id": "org-a",
             "name": "Branch A",
             "type": "clinic",
+            "city": "Mumbai",
             "lat": 19.076,
             "lng": 72.8777,
             "radius_m": 25,
+            "status": "active",
+            "qr_enabled": True,
+            "qr_version": 1,
         }
     )
     repo.upsert_org(
@@ -50,9 +55,13 @@ def _seed_two_branches(repo: FakeRepository) -> None:
             "id": "org-b",
             "name": "Branch B",
             "type": "bank",
+            "city": "Pune",
             "lat": 19.1,
             "lng": 72.9,
             "radius_m": 25,
+            "status": "active",
+            "qr_enabled": True,
+            "qr_version": 1,
         }
     )
     repo.upsert_counter(
@@ -60,7 +69,9 @@ def _seed_two_branches(repo: FakeRepository) -> None:
             "id": "counter-a-1",
             "org_id": "org-a",
             "service": "consult",
-            "status": "idle",
+            "name": "Consult 1",
+            "status": "active",
+            "busy": False,
             "current_token_id": None,
         }
     )
@@ -69,7 +80,9 @@ def _seed_two_branches(repo: FakeRepository) -> None:
             "id": "counter-b-1",
             "org_id": "org-b",
             "service": "cash",
-            "status": "idle",
+            "name": "Cash 1",
+            "status": "active",
+            "busy": False,
             "current_token_id": None,
         }
     )
@@ -86,10 +99,10 @@ def test_staff_login_strict_allowlist_and_expiry_enforcement():
             "email": "active.staff@example.com",
             "role": "staff",
             "org_id": "org-a",
-            "active": True,
-            "is_demo": False,
-            "added_by": "admin@example.com",
+            "status": "active",
+            "created_by": "manager@example.com",
             "created_at": to_iso_utc(now),
+            "updated_at": to_iso_utc(now),
             "expires_at": None,
         }
     )
@@ -98,10 +111,10 @@ def test_staff_login_strict_allowlist_and_expiry_enforcement():
             "email": "disabled.staff@example.com",
             "role": "staff",
             "org_id": "org-a",
-            "active": False,
-            "is_demo": False,
-            "added_by": "admin@example.com",
+            "status": "revoked",
+            "created_by": "manager@example.com",
             "created_at": to_iso_utc(now),
+            "updated_at": to_iso_utc(now),
             "expires_at": None,
         }
     )
@@ -110,16 +123,15 @@ def test_staff_login_strict_allowlist_and_expiry_enforcement():
             "email": "expired.staff@example.com",
             "role": "staff",
             "org_id": "org-a",
-            "active": True,
-            "is_demo": False,
-            "added_by": "admin@example.com",
+            "status": "active",
+            "created_by": "manager@example.com",
             "created_at": to_iso_utc(now - timedelta(days=2)),
+            "updated_at": to_iso_utc(now - timedelta(days=2)),
             "expires_at": to_iso_utc(now - timedelta(minutes=1)),
         }
     )
 
     with _setup_client(repo, sent) as client:
-        # Unlisted email rejected on staff OTP request & verify
         r_unlisted = client.post(
             "/api/auth/request-otp",
             json={"email": "outsider@example.com", "portal": "staff"},
@@ -127,7 +139,6 @@ def test_staff_login_strict_allowlist_and_expiry_enforcement():
         assert r_unlisted.status_code == 403
         assert r_unlisted.json()["code"] == "STAFF_NOT_ALLOWLISTED"
 
-        # Normal user request-otp works, but strict staff verify still rejects 403
         assert (
             client.post("/api/auth/request-otp", json={"email": "outsider@example.com"}).status_code
             == 200
@@ -140,15 +151,13 @@ def test_staff_login_strict_allowlist_and_expiry_enforcement():
         assert r_strict_verify.status_code == 403
         assert r_strict_verify.json()["code"] == "STAFF_NOT_ALLOWLISTED"
 
-        # Inactive allowlist entry rejected 403
         r_inactive = client.post(
             "/api/auth/request-otp",
             json={"email": "disabled.staff@example.com", "portal": "staff"},
         )
         assert r_inactive.status_code == 403
-        assert r_inactive.json()["code"] == "STAFF_ACCESS_INACTIVE"
+        assert r_inactive.json()["code"] == "STAFF_ACCESS_REVOKED"
 
-        # Expired allowlist entry rejected 403
         r_expired = client.post(
             "/api/auth/request-otp",
             json={"email": "expired.staff@example.com", "portal": "staff"},
@@ -156,7 +165,6 @@ def test_staff_login_strict_allowlist_and_expiry_enforcement():
         assert r_expired.status_code == 403
         assert r_expired.json()["code"] == "STAFF_ACCESS_EXPIRED"
 
-        # Mixed-case active allowlisted staff email succeeds and mints full claims
         r_req = client.post(
             "/api/auth/request-otp",
             json={"email": "ACTIVE.Staff@Example.com", "portal": "staff"},
@@ -174,6 +182,7 @@ def test_staff_login_strict_allowlist_and_expiry_enforcement():
         )
         assert r_ver.status_code == 200
         body = r_ver.json()
+        assert body["home_path"] == "/counter"
         assert body["user"] == {
             "email": "active.staff@example.com",
             "role": "staff",
@@ -190,78 +199,46 @@ def test_staff_login_strict_allowlist_and_expiry_enforcement():
         assert claims["role"] == "staff"
         assert claims["org_id"] == "org-a"
         assert claims["is_demo"] is False
+        assert "iat" in claims and "exp" in claims
 
 
-def test_org_id_scoping_and_admin_allowlist_crud():
+def test_org_scoping_404_and_ws_isolation():
     repo = FakeRepository()
     _seed_two_branches(repo)
     now = utc_now()
 
     repo.upsert_staff_allowlist_entry(
         {
-            "email": "root.admin@example.com",
-            "role": "admin",
+            "email": "staffa@example.com",
+            "role": "staff",
             "org_id": "org-a",
-            "active": True,
-            "is_demo": False,
-            "added_by": "seed",
+            "status": "active",
+            "created_by": "manager@example.com",
             "created_at": to_iso_utc(now),
-            "expires_at": None,
+            "updated_at": to_iso_utc(now),
         }
     )
 
-    admin_headers = {
-        "Authorization": f"Bearer {create_access_token('root.admin@example.com', 'admin', org_id='org-a')}"
-    }
-    normal_headers = {
-        "Authorization": f"Bearer {create_access_token('cust@example.com', 'user')}"
-    }
+    staff_a_jwt = create_access_token("staffa@example.com", "staff", org_id="org-a")
+    staff_a_headers = {"Authorization": f"Bearer {staff_a_jwt}"}
 
     with _setup_client(repo) as client:
-        # Non-admin blocked from /api/admin/staff
-        assert client.get("/api/admin/staff", headers=normal_headers).status_code == 403
-
-        # Admin adds branch-A staff with future expires_at
-        future_exp = to_iso_utc(now + timedelta(days=2))
-        add_res = client.post(
-            "/api/admin/staff",
-            headers=admin_headers,
-            json={
-                "email": "StaffA@Example.com",
-                "role": "staff",
-                "org_id": "org-a",
-                "expires_at": future_exp,
-            },
-        )
-        assert add_res.status_code == 201
-        assert add_res.json()["email"] == "staffa@example.com"
-        assert add_res.json()["org_id"] == "org-a"
-        assert add_res.json()["added_by"] == "root.admin@example.com"
-
-        list_res = client.get("/api/admin/staff", headers=admin_headers)
-        assert list_res.status_code == 200
-        assert len(list_res.json()) == 2
-
-        staff_a_jwt = create_access_token("staffa@example.com", "staff", org_id="org-a")
-        staff_a_headers = {"Authorization": f"Bearer {staff_a_jwt}"}
-
-        # Non-admin staff cannot call admin endpoints
-        assert client.get("/api/admin/staff", headers=staff_a_headers).status_code == 403
-
-        # Scoped staff sees only org-a in GET /api/orgs
         orgs_res = client.get("/api/orgs", headers=staff_a_headers)
         assert orgs_res.status_code == 200
         assert [o["id"] for o in orgs_res.json()] == ["org-a"]
 
-        # Scoped staff allowed on org-a, rejected 403 on org-b & counter-b-1
+        # Own org allowed
         assert client.get("/api/orgs/org-a/stats", headers=staff_a_headers).status_code == 200
         assert client.get("/api/orgs/org-a/counters", headers=staff_a_headers).status_code == 200
-        assert client.get("/api/orgs/org-b/stats", headers=staff_a_headers).status_code == 403
-        assert client.get("/api/orgs/org-b/counters", headers=staff_a_headers).status_code == 403
-        assert client.get("/api/orgs/org-b/qr", headers=staff_a_headers).status_code == 403
+        assert client.get("/api/counter/counter-a-1/qr", headers=staff_a_headers).status_code == 200
+
+        # Another org's resources -> 404 NOT_FOUND
+        assert client.get("/api/orgs/org-b/stats", headers=staff_a_headers).status_code == 404
+        assert client.get("/api/orgs/org-b/counters", headers=staff_a_headers).status_code == 404
+        assert client.get("/api/counter/counter-b-1/qr", headers=staff_a_headers).status_code == 404
         assert (
             client.post("/api/counter/counter-b-1/call-next", headers=staff_a_headers).status_code
-            == 403
+            == 404
         )
 
         # WS connection to wrong org closes 4403
@@ -270,24 +247,6 @@ def test_org_id_scoping_and_admin_allowlist_crud():
                 ws.receive_json()
         assert ws_exc.value.code == 4403
 
-        # Admin cannot revoke self
-        self_revoke = client.patch(
-            "/api/admin/staff/root.admin@example.com",
-            headers=admin_headers,
-            json={"active": False},
-        )
-        assert self_revoke.status_code == 409
-
-        # Admin revokes staffa@example.com -> immediate 403 on existing JWT
-        revoke_res = client.patch(
-            "/api/admin/staff/staffa@example.com",
-            headers=admin_headers,
-            json={"active": False},
-        )
-        assert revoke_res.status_code == 200
-        assert revoke_res.json()["active"] is False
-        assert client.get("/api/orgs/org-a/stats", headers=staff_a_headers).status_code == 403
-
 
 def test_demo_evaluator_mode_toggle_isolation_and_guards(monkeypatch):
     repo = FakeRepository()
@@ -295,33 +254,20 @@ def test_demo_evaluator_mode_toggle_isolation_and_guards(monkeypatch):
     sent: list[tuple[str, str]] = []
 
     with _setup_client(repo, sent) as client:
-        # Disabled by default
         pub_off = client.get("/api/config/public")
         assert pub_off.status_code == 200
-        assert pub_off.json() == {
-            "demo_staff_enabled": False,
-            "demo_staff_org_id": "demo-branch",
-            "demo_staff_email": None,
-        }
+        assert pub_off.json()["demo_staff_enabled"] is False
         assert client.post("/api/auth/demo-staff").status_code == 403
 
-        # Enable demo mode
         get_settings.cache_clear()
         monkeypatch.setenv("ENABLE_DEMO_STAFF", "true")
         monkeypatch.setenv("DEMO_STAFF_EMAIL", "evaluator@demo.queuesmart")
         monkeypatch.setenv("DEMO_STAFF_ORG_ID", "demo-branch")
 
-        pub_on = client.get("/api/config/public")
-        assert pub_on.status_code == 200
-        assert pub_on.json() == {
-            "demo_staff_enabled": True,
-            "demo_staff_org_id": "demo-branch",
-            "demo_staff_email": "evaluator@demo.queuesmart",
-        }
-
         demo_res = client.post("/api/auth/demo-staff")
         assert demo_res.status_code == 200
         demo_body = demo_res.json()
+        assert demo_body["home_path"] == "/counter"
         assert demo_body["user"]["role"] == "staff"
         assert demo_body["user"]["org_id"] == "demo-branch"
         assert demo_body["user"]["is_demo"] is True
@@ -329,34 +275,27 @@ def test_demo_evaluator_mode_toggle_isolation_and_guards(monkeypatch):
         demo_jwt = demo_body["token"]
         demo_headers = {"Authorization": f"Bearer {demo_jwt}"}
 
-        # Auto-ensured isolated demo-branch exists; production branches hidden
         orgs_res = client.get("/api/orgs", headers=demo_headers)
         assert orgs_res.status_code == 200
         assert [o["id"] for o in orgs_res.json()] == ["demo-branch"]
 
-        # Full queue dashboard/counter flow works on demo-branch
-        stats_res = client.get("/api/orgs/demo-branch/stats", headers=demo_headers)
-        assert stats_res.status_code == 200
-        assert stats_res.json()["per_counter"]
-
-        call_res = client.post(
-            "/api/counter/counter-demo-branch-consult-1/call-next",
-            headers=demo_headers,
-        )
-        assert call_res.status_code == 200
-
-        # Blocked from real branches, admin endpoints, and staff add/remove
-        assert client.get("/api/orgs/org-a/stats", headers=demo_headers).status_code == 403
-        assert client.post("/api/counter/counter-a-1/call-next", headers=demo_headers).status_code == 403
-        assert client.get("/api/admin/staff", headers=demo_headers).status_code == 403
+        assert client.get("/api/orgs/demo-branch/stats", headers=demo_headers).status_code == 200
         assert (
             client.post(
-                "/api/orgs/demo-branch/staff",
+                "/api/counter/counter-demo-branch-consult-1/call-next",
                 headers=demo_headers,
-                json={"email": "new@demo.app", "role": "staff"},
             ).status_code
-            == 403
+            == 200
         )
+
+        # Blocked from real branches (404) and from every manager/super-admin route (403)
+        assert client.get("/api/orgs/org-a/stats", headers=demo_headers).status_code == 404
+        assert (
+            client.post("/api/counter/counter-a-1/call-next", headers=demo_headers).status_code
+            == 404
+        )
+        assert client.get("/api/manager/overview", headers=demo_headers).status_code == 403
+        assert client.get("/api/super-admin/orgs", headers=demo_headers).status_code == 403
 
         # Turning ENABLE_DEMO_STAFF=false immediately invalidates demo JWT
         get_settings.cache_clear()

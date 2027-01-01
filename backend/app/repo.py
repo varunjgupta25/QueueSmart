@@ -45,10 +45,26 @@ def parse_iso_utc(value: datetime | str | None) -> datetime | None:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
+def is_counter_paused(counter: dict[str, Any]) -> bool:
+    raw_status = str(counter.get("status") or "active").strip().lower()
+    return raw_status in ("paused", "closed") or counter.get("active") is False
+
+
+def is_counter_busy(counter: dict[str, Any]) -> bool:
+    if "busy" in counter and counter["busy"] is not None:
+        return bool(counter["busy"])
+    return str(counter.get("status") or "").strip().lower() == "busy" or (
+        counter.get("current_token_id") is not None
+    )
+
+
 class QueueRepository(Protocol):
     def get_user(self, email: str) -> dict[str, Any] | None: ...
     def get_or_create_user(self, email: str, default_role: str = "user") -> dict[str, Any]: ...
     def upsert_user(self, user: dict[str, Any]) -> dict[str, Any]: ...
+    def update_user_profile(
+        self, email: str, display_name: str, consent_at: str, consent_version: str
+    ) -> dict[str, Any]: ...
     def list_staff_users(self) -> list[dict[str, Any]]: ...
 
     def get_otp(self, email: str) -> dict[str, Any] | None: ...
@@ -58,6 +74,9 @@ class QueueRepository(Protocol):
     def list_orgs(self) -> list[dict[str, Any]]: ...
     def get_org(self, org_id: str) -> dict[str, Any] | None: ...
     def upsert_org(self, org: dict[str, Any]) -> dict[str, Any]: ...
+    def create_org_atomic(self, org: dict[str, Any]) -> dict[str, Any]: ...
+    def patch_org(self, org_id: str, updates: dict[str, Any]) -> dict[str, Any] | None: ...
+    def increment_org_qr_version(self, org_id: str, now: datetime) -> dict[str, Any]: ...
 
     def list_org_services(
         self, org_id: str, include_inactive: bool = False
@@ -68,9 +87,8 @@ class QueueRepository(Protocol):
 
     def get_staff_allowlist_entry(self, email: str) -> dict[str, Any] | None: ...
     def list_staff_allowlist(self) -> list[dict[str, Any]]: ...
-    def upsert_staff_allowlist_entry(
-        self, entry: dict[str, Any]
-    ) -> dict[str, Any]: ...
+    def upsert_staff_allowlist_entry(self, entry: dict[str, Any]) -> dict[str, Any]: ...
+    def create_staff_allowlist_entry_atomic(self, entry: dict[str, Any]) -> dict[str, Any]: ...
     def patch_staff_allowlist_entry(
         self, email: str, updates: dict[str, Any]
     ) -> dict[str, Any] | None: ...
@@ -100,6 +118,13 @@ class QueueRepository(Protocol):
         service: str,
         label: str | None,
         now: datetime,
+        status: str = "active",
+    ) -> dict[str, Any]: ...
+    def update_counter_atomic(
+        self, org_id: str, counter_id: str, updates: dict[str, Any], now: datetime
+    ) -> dict[str, Any]: ...
+    def delete_counter_atomic(
+        self, org_id: str, counter_id: str, now: datetime
     ) -> dict[str, Any]: ...
     def deactivate_counter_atomic(
         self, org_id: str, counter_id: str, now: datetime
@@ -107,13 +132,24 @@ class QueueRepository(Protocol):
     def heal_orphaned_counter_atomic(self, counter_id: str) -> bool: ...
 
     def list_tokens_for_org(self, org_id: str) -> list[dict[str, Any]]: ...
+    def list_today_tokens_for_org(
+        self, org_id: str, now: datetime
+    ) -> list[dict[str, Any]]: ...
     def list_today_active_tokens(
         self, org_id: str, service: str, now: datetime
     ) -> list[dict[str, Any]]: ...
     def list_called_tokens(self) -> list[dict[str, Any]]: ...
     def get_active_token_doc_for_user(self, email: str) -> dict[str, Any] | None: ...
     def create_token_atomic(
-        self, user_email: str, org_id: str, service: str, now: datetime
+        self,
+        user_email: str,
+        org_id: str,
+        service: str,
+        now: datetime,
+        *,
+        presence: str = "unverified",
+        qr_src: str | None = None,
+        customer_label: str | None = None,
     ) -> dict[str, Any]: ...
     def delete_active_token_for_user(self, email: str) -> dict[str, Any] | None: ...
 
@@ -134,6 +170,9 @@ class QueueRepository(Protocol):
     ) -> bool: ...
     def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool: ...
 
+    def append_audit_log(self, entry: dict[str, Any]) -> dict[str, Any]: ...
+    def list_audit_logs(self, org_id: str | None = None) -> list[dict[str, Any]]: ...
+
 
 class FirestoreRepository:
     """Thin Firebase Admin Firestore data-access layer."""
@@ -149,6 +188,7 @@ class FirestoreRepository:
         self._sequences = client.collection("token_sequences")
         self._service_stats = client.collection("service_stats")
         self._qr_nonces = client.collection("qr_nonces")
+        self._audit_log = client.collection("audit_log")
 
     def get_user(self, email: str) -> dict[str, Any] | None:
         snap = self._users.document(email.strip().lower()).get()
@@ -173,14 +213,45 @@ class FirestoreRepository:
 
     def upsert_user(self, user: dict[str, Any]) -> dict[str, Any]:
         normalized = user["email"].strip().lower()
-        payload = {
+        payload: dict[str, Any] = {
             "email": normalized,
             "role": user.get("role", "user"),
             "strikes": int(user.get("strikes", 0)),
             "created_at": to_iso_utc(user.get("created_at") or utc_now()),
         }
+        for field in ("display_name", "consent_at", "consent_version"):
+            if field in user and user[field] is not None:
+                payload[field] = user[field]
         self._users.document(normalized).set(payload, merge=True)
-        return payload
+        stored = self._users.document(normalized).get()
+        return stored.to_dict() if stored.exists else payload
+
+    def update_user_profile(
+        self, email: str, display_name: str, consent_at: str, consent_version: str
+    ) -> dict[str, Any]:
+        normalized = email.strip().lower()
+        doc_ref = self._users.document(normalized)
+        snap = doc_ref.get()
+        if not snap.exists:
+            payload = {
+                "email": normalized,
+                "role": "user",
+                "strikes": 0,
+                "created_at": to_iso_utc(utc_now()),
+                "display_name": display_name,
+                "consent_at": consent_at,
+                "consent_version": consent_version,
+            }
+            doc_ref.set(payload)
+            return payload
+        updates = {
+            "display_name": display_name,
+            "consent_at": consent_at,
+            "consent_version": consent_version,
+        }
+        doc_ref.set(updates, merge=True)
+        updated = doc_ref.get()
+        return updated.to_dict() or {**snap.to_dict(), **updates}
 
     def get_otp(self, email: str) -> dict[str, Any] | None:
         snap = self._otps.document(email.strip().lower()).get()
@@ -204,9 +275,66 @@ class FirestoreRepository:
         return snap.to_dict()
 
     def upsert_org(self, org: dict[str, Any]) -> dict[str, Any]:
-        payload = dict(org)
+        payload = {
+            "status": "active",
+            "qr_enabled": True,
+            "qr_version": 1,
+            "city": "",
+            **dict(org),
+        }
         self._orgs.document(payload["id"]).set(payload, merge=True)
-        return payload
+        snap = self._orgs.document(payload["id"]).get()
+        return snap.to_dict() if snap.exists else payload
+
+    def create_org_atomic(self, org: dict[str, Any]) -> dict[str, Any]:
+        org_id = str(org["id"]).strip()
+        org_ref = self._orgs.document(org_id)
+        transaction = self._db.transaction()
+
+        @firestore.transactional
+        def _txn(txn: firestore.Transaction) -> dict[str, Any]:
+            snap = next(iter(txn.get(org_ref)), None)
+            if snap is not None and snap.exists:
+                raise ApiError(409, "ORG_EXISTS", f"Organization '{org_id}' already exists.")
+            payload = {
+                "status": "active",
+                "qr_enabled": True,
+                "qr_version": 1,
+                "city": "",
+                **dict(org),
+                "id": org_id,
+            }
+            txn.set(org_ref, payload)
+            return payload
+
+        return _txn(transaction)
+
+    def patch_org(self, org_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
+        org_ref = self._orgs.document(org_id)
+        snap = org_ref.get()
+        if not snap.exists:
+            return None
+        org_ref.set(updates, merge=True)
+        updated = org_ref.get()
+        return updated.to_dict()
+
+    def increment_org_qr_version(self, org_id: str, now: datetime) -> dict[str, Any]:
+        org_ref = self._orgs.document(org_id)
+        now_iso = to_iso_utc(now)
+        transaction = self._db.transaction()
+
+        @firestore.transactional
+        def _txn(txn: firestore.Transaction) -> dict[str, Any]:
+            snap = next(iter(txn.get(org_ref)), None)
+            if snap is None or not snap.exists:
+                raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+            data = snap.to_dict() or {}
+            next_version = int(data.get("qr_version") or 1) + 1
+            updates = {"qr_version": next_version, "updated_at": now_iso}
+            txn.set(org_ref, updates, merge=True)
+            return {**data, **updates}
+
+        return _txn(transaction)
 
     def list_staff_users(self) -> list[dict[str, Any]]:
         query = self._users.where(filter=FieldFilter("role", "==", "staff"))
@@ -227,17 +355,32 @@ class FirestoreRepository:
         docs.sort(key=lambda item: str(item.get("email") or ""))
         return docs
 
-    def upsert_staff_allowlist_entry(
-        self, entry: dict[str, Any]
-    ) -> dict[str, Any]:
+    def upsert_staff_allowlist_entry(self, entry: dict[str, Any]) -> dict[str, Any]:
         normalized = str(entry["email"]).strip().lower()
-        payload = {
-            **entry,
-            "email": normalized,
-        }
+        payload = {**entry, "email": normalized}
         self._staff_allowlist.document(normalized).set(payload, merge=True)
         stored = self._staff_allowlist.document(normalized).get()
         return {"email": normalized, **(stored.to_dict() or payload)}
+
+    def create_staff_allowlist_entry_atomic(self, entry: dict[str, Any]) -> dict[str, Any]:
+        normalized = str(entry["email"]).strip().lower()
+        entry_ref = self._staff_allowlist.document(normalized)
+        transaction = self._db.transaction()
+
+        @firestore.transactional
+        def _txn(txn: firestore.Transaction) -> dict[str, Any]:
+            snap = next(iter(txn.get(entry_ref)), None)
+            if snap is not None and snap.exists:
+                raise ApiError(
+                    409,
+                    "EMAIL_EXISTS",
+                    f"'{normalized}' is already registered on the staff allowlist.",
+                )
+            payload = {**entry, "email": normalized}
+            txn.set(entry_ref, payload)
+            return payload
+
+        return _txn(transaction)
 
     def patch_staff_allowlist_entry(
         self, email: str, updates: dict[str, Any]
@@ -272,11 +415,7 @@ class FirestoreRepository:
         self, org_id: str, service_doc: dict[str, Any]
     ) -> dict[str, Any]:
         doc_id = str(service_doc["id"]).strip().lower()
-        payload = {
-            **service_doc,
-            "id": doc_id,
-            "org_id": org_id,
-        }
+        payload = {**service_doc, "id": doc_id, "org_id": org_id}
         self._services_col(org_id).document(doc_id).set(payload, merge=True)
         return payload
 
@@ -369,14 +508,6 @@ class FirestoreRepository:
 
         return _txn(transaction)
 
-    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
-        now_ts = int(now.timestamp())
-        snap = self._qr_nonces.document(nonce_key).get()
-        if not snap.exists:
-            return False
-        existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
-        return existing_exp > now_ts
-
     def deactivate_org_staff_atomic(
         self, org_id: str, email_or_id: str, now: datetime
     ) -> dict[str, Any]:
@@ -392,20 +523,12 @@ class FirestoreRepository:
             None,
         )
         if target is None:
-            raise ApiError(
-                404,
-                "STAFF_NOT_FOUND",
-                f"Active staff member '{key}' not found.",
-            )
+            raise ApiError(404, "STAFF_NOT_FOUND", f"Active staff member '{key}' not found.")
 
         if target.get("role") == "manager":
             active_managers = [d for d in staff_docs if d.get("role") == "manager"]
             if len(active_managers) <= 1:
-                raise ApiError(
-                    409,
-                    "LAST_MANAGER",
-                    "Cannot remove the last remaining manager.",
-                )
+                raise ApiError(409, "LAST_MANAGER", "Cannot remove the last remaining manager.")
 
         doc_id = str(target.get("id") or target["email"]).strip().lower()
         target_email = str(target["email"]).strip().lower()
@@ -433,11 +556,15 @@ class FirestoreRepository:
         return [{"id": snap.id, **(snap.to_dict() or {})} for snap in query.stream()]
 
     def list_busy_counters(self) -> list[dict[str, Any]]:
-        query = self._counters.where(filter=FieldFilter("status", "==", "busy"))
+        query = self._counters.where(filter=FieldFilter("busy", "==", True))
         return [snap.to_dict() for snap in query.stream()]
 
     def upsert_counter(self, counter: dict[str, Any]) -> dict[str, Any]:
         payload = dict(counter)
+        if payload.get("status") in ("idle", "busy"):
+            payload["busy"] = payload["status"] == "busy"
+            payload["status"] = "active"
+        payload.setdefault("name", payload.get("label") or payload["id"])
         self._counters.document(payload["id"]).set(payload, merge=True)
         return payload
 
@@ -448,46 +575,38 @@ class FirestoreRepository:
         service: str,
         label: str | None,
         now: datetime,
+        status: str = "active",
     ) -> dict[str, Any]:
         counter_ref = self._counters.document(counter_id)
         now_iso = to_iso_utc(now)
+        display_name = label or counter_id
         transaction = self._db.transaction()
 
         @firestore.transactional
         def _txn(txn: firestore.Transaction) -> dict[str, Any]:
             snap = next(iter(txn.get(counter_ref)), None)
             if snap is not None and snap.exists:
-                raise ApiError(
-                    409,
-                    "COUNTER_EXISTS",
-                    f"Counter '{counter_id}' already exists.",
-                )
+                raise ApiError(409, "COUNTER_EXISTS", f"Counter '{counter_id}' already exists.")
             doc: dict[str, Any] = {
                 "id": counter_id,
                 "org_id": org_id,
                 "service": service,
-                "status": "idle",
-                "active": True,
+                "name": display_name,
+                "label": display_name,
+                "status": "paused" if status == "paused" else "active",
+                "active": status != "paused",
+                "busy": False,
                 "current_token_id": None,
                 "created_at": now_iso,
+                "updated_at": now_iso,
             }
-            if label:
-                doc["label"] = label
             txn.set(counter_ref, doc)
             return doc
 
         return _txn(transaction)
 
-    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
-        now_ts = int(now.timestamp())
-        snap = self._qr_nonces.document(nonce_key).get()
-        if not snap.exists:
-            return False
-        existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
-        return existing_exp > now_ts
-
-    def deactivate_counter_atomic(
-        self, org_id: str, counter_id: str, now: datetime
+    def update_counter_atomic(
+        self, org_id: str, counter_id: str, updates: dict[str, Any], now: datetime
     ) -> dict[str, Any]:
         counter_ref = self._counters.document(counter_id)
         now_iso = to_iso_utc(now)
@@ -497,21 +616,42 @@ class FirestoreRepository:
         def _txn(txn: firestore.Transaction) -> dict[str, Any]:
             snap = next(iter(txn.get(counter_ref)), None)
             if snap is None or not snap.exists:
-                raise ApiError(
-                    404,
-                    "COUNTER_NOT_FOUND",
-                    f"Counter '{counter_id}' not found.",
-                )
+                raise ApiError(404, "COUNTER_NOT_FOUND", f"Counter '{counter_id}' not found.")
             counter = snap.to_dict() or {}
             if counter.get("org_id") != org_id:
-                raise ApiError(
-                    404,
-                    "COUNTER_NOT_FOUND",
-                    f"Counter '{counter_id}' not found in '{org_id}'.",
-                )
+                raise ApiError(404, "NOT_FOUND", "Resource not found.")
+            patch: dict[str, Any] = {"updated_at": now_iso}
+            if "name" in updates and updates["name"] is not None:
+                patch["name"] = updates["name"]
+                patch["label"] = updates["name"]
+            if "service" in updates and updates["service"] is not None:
+                patch["service"] = updates["service"]
+            if "status" in updates and updates["status"] is not None:
+                patch["status"] = updates["status"]
+                patch["active"] = updates["status"] != "paused"
+            merged = {**counter, **patch}
+            txn.set(counter_ref, patch, merge=True)
+            return merged
+
+        return _txn(transaction)
+
+    def delete_counter_atomic(
+        self, org_id: str, counter_id: str, now: datetime
+    ) -> dict[str, Any]:
+        counter_ref = self._counters.document(counter_id)
+        transaction = self._db.transaction()
+
+        @firestore.transactional
+        def _txn(txn: firestore.Transaction) -> dict[str, Any]:
+            snap = next(iter(txn.get(counter_ref)), None)
+            if snap is None or not snap.exists:
+                raise ApiError(404, "COUNTER_NOT_FOUND", f"Counter '{counter_id}' not found.")
+            counter = snap.to_dict() or {}
+            if counter.get("org_id") != org_id:
+                raise ApiError(404, "NOT_FOUND", "Resource not found.")
 
             token_doc_id = counter.get("current_token_id")
-            if counter.get("status") == "busy" or token_doc_id is not None:
+            if is_counter_busy(counter) or token_doc_id is not None:
                 token_active = True
                 if token_doc_id:
                     token_snap = next(
@@ -526,29 +666,18 @@ class FirestoreRepository:
                     raise ApiError(
                         409,
                         "COUNTER_BUSY",
-                        f"Counter '{counter_id}' is currently serving a token.",
+                        f"Counter '{counter_id}' is currently holding an active token.",
                     )
 
-            updated = {
-                **counter,
-                "id": counter_id,
-                "status": "closed",
-                "active": False,
-                "current_token_id": None,
-                "closed_at": now_iso,
-            }
-            txn.set(counter_ref, updated, merge=True)
-            return updated
+            txn.delete(counter_ref)
+            return counter
 
         return _txn(transaction)
 
-    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
-        now_ts = int(now.timestamp())
-        snap = self._qr_nonces.document(nonce_key).get()
-        if not snap.exists:
-            return False
-        existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
-        return existing_exp > now_ts
+    def deactivate_counter_atomic(
+        self, org_id: str, counter_id: str, now: datetime
+    ) -> dict[str, Any]:
+        return self.delete_counter_atomic(org_id, counter_id, now)
 
     def heal_orphaned_counter_atomic(self, counter_id: str) -> bool:
         counter_ref = self._counters.document(counter_id)
@@ -560,7 +689,7 @@ class FirestoreRepository:
             if counter_snap is None or not counter_snap.exists:
                 return False
             counter = counter_snap.to_dict() or {}
-            if counter.get("status") != "busy":
+            if not is_counter_busy(counter):
                 return False
 
             token_doc_id = counter.get("current_token_id")
@@ -572,35 +701,39 @@ class FirestoreRepository:
                     if token.get("status") in ACTIVE_TOKEN_STATUSES:
                         return False
 
-            txn.set(counter_ref, {"status": "idle", "current_token_id": None}, merge=True)
+            patch: dict[str, Any] = {"busy": False, "current_token_id": None}
+            if counter.get("status") == "busy":
+                patch["status"] = "active"
+            txn.set(counter_ref, patch, merge=True)
             return True
 
         return _txn(transaction)
-
-    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
-        now_ts = int(now.timestamp())
-        snap = self._qr_nonces.document(nonce_key).get()
-        if not snap.exists:
-            return False
-        existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
-        return existing_exp > now_ts
 
     def list_tokens_for_org(self, org_id: str) -> list[dict[str, Any]]:
         query = self._tokens.where(filter=FieldFilter("org_id", "==", org_id))
         return [{**(snap.to_dict() or {}), "_doc_id": snap.id} for snap in query.stream()]
 
+    def list_today_tokens_for_org(
+        self, org_id: str, now: datetime
+    ) -> list[dict[str, Any]]:
+        # Pure equality filters (org_id ==, day ==) require zero composite indexes.
+        day_str = now.astimezone(timezone.utc).strftime("%Y%m%d")
+        query = (
+            self._tokens.where(filter=FieldFilter("org_id", "==", org_id))
+            .where(filter=FieldFilter("day", "==", day_str))
+        )
+        return [{**(snap.to_dict() or {}), "_doc_id": snap.id} for snap in query.stream()]
+
     def list_today_active_tokens(
         self, org_id: str, service: str, now: datetime
     ) -> list[dict[str, Any]]:
-        # Requires a Firestore composite index on tokens: (org_id ASC, service ASC, date ASC, status ASC).
-        date_str = now.astimezone(timezone.utc).strftime("%Y%m%d")
-        query = (
-            self._tokens.where(filter=FieldFilter("org_id", "==", org_id))
-            .where(filter=FieldFilter("service", "==", service))
-            .where(filter=FieldFilter("date", "==", date_str))
-            .where(filter=FieldFilter("status", "in", list(ACTIVE_TOKEN_STATUSES)))
-        )
-        return [{**(snap.to_dict() or {}), "_doc_id": snap.id} for snap in query.stream()]
+        # Uses equality-only query on (org_id, day) to avoid composite indexes.
+        today_tokens = self.list_today_tokens_for_org(org_id, now)
+        return [
+            tok
+            for tok in today_tokens
+            if tok.get("service") == service and tok.get("status") in ACTIVE_TOKEN_STATUSES
+        ]
 
     def list_called_tokens(self) -> list[dict[str, Any]]:
         query = self._tokens.where(filter=FieldFilter("status", "==", "called"))
@@ -616,11 +749,19 @@ class FirestoreRepository:
         return None
 
     def create_token_atomic(
-        self, user_email: str, org_id: str, service: str, now: datetime
+        self,
+        user_email: str,
+        org_id: str,
+        service: str,
+        now: datetime,
+        *,
+        presence: str = "unverified",
+        qr_src: str | None = None,
+        customer_label: str | None = None,
     ) -> dict[str, Any]:
         normalized = user_email.strip().lower()
-        date_str = now.astimezone(timezone.utc).strftime("%Y%m%d")
-        seq_ref = self._sequences.document(f"{org_id}_{service}_{date_str}")
+        day_str = now.astimezone(timezone.utc).strftime("%Y%m%d")
+        seq_ref = self._sequences.document(f"{org_id}_{service}_{day_str}")
         user_query = self._tokens.where(filter=FieldFilter("user_email", "==", normalized))
         now_iso = to_iso_utc(now)
 
@@ -648,17 +789,21 @@ class FirestoreRepository:
 
             txn.set(seq_ref, {"last_number": next_number}, merge=True)
 
-            doc_id = f"{org_id}_{service}_{date_str}_{next_number:03d}"
-            token_doc = {
+            doc_id = f"{org_id}_{service}_{day_str}_{next_number:03d}"
+            token_doc: dict[str, Any] = {
                 "id": doc_id,
                 "user_email": normalized,
                 "org_id": org_id,
                 "service": service,
-                "date": date_str,
+                "day": day_str,
+                "date": day_str,
                 "number": next_number,
                 "status": "waiting",
                 "counter": None,
                 "alerted": False,
+                "presence": presence,
+                "qr_src": qr_src,
+                "customer_label": customer_label,
                 "joined_at": now_iso,
                 "created_at": now_iso,
             }
@@ -666,14 +811,6 @@ class FirestoreRepository:
             return {**token_doc, "_doc_id": doc_id}
 
         return _txn(transaction)
-
-    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
-        now_ts = int(now.timestamp())
-        snap = self._qr_nonces.document(nonce_key).get()
-        if not snap.exists:
-            return False
-        existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
-        return existing_exp > now_ts
 
     def delete_active_token_for_user(self, email: str) -> dict[str, Any] | None:
         normalized = email.strip().lower()
@@ -703,24 +840,15 @@ class FirestoreRepository:
                 if counter_snap is not None and counter_snap.exists:
                     counter = counter_snap.to_dict() or {}
                     if counter.get("current_token_id") == doc_id:
-                        txn.set(
-                            counter_ref,
-                            {"status": "idle", "current_token_id": None},
-                            merge=True,
-                        )
+                        patch: dict[str, Any] = {"busy": False, "current_token_id": None}
+                        if counter.get("status") == "busy":
+                            patch["status"] = "active"
+                        txn.set(counter_ref, patch, merge=True)
 
             txn.delete(active_snap.reference)
             return {**token, "_doc_id": doc_id}
 
         return _txn(transaction)
-
-    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
-        now_ts = int(now.timestamp())
-        snap = self._qr_nonces.document(nonce_key).get()
-        if not snap.exists:
-            return False
-        existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
-        return existing_exp > now_ts
 
     def get_service_stats(self, org_id: str, service: str) -> dict[str, Any] | None:
         snap = self._service_stats.document(f"{org_id}_{service}").get()
@@ -742,9 +870,9 @@ class FirestoreRepository:
             if counter_snap is None or not counter_snap.exists:
                 raise ApiError(404, "COUNTER_NOT_FOUND", f"Counter '{counter_id}' not found.")
             counter = counter_snap.to_dict() or {}
-            if counter.get("status") == "closed":
-                raise ApiError(409, "COUNTER_CLOSED", f"Counter '{counter_id}' is closed.")
-            if counter.get("status") == "busy" or counter.get("current_token_id") is not None:
+            if is_counter_paused(counter):
+                raise ApiError(409, "COUNTER_PAUSED", f"Counter '{counter_id}' is paused.")
+            if is_counter_busy(counter):
                 raise ApiError(409, "COUNTER_BUSY", f"Counter '{counter_id}' is busy.")
 
             token_snap = next(iter(txn.get(token_ref)), None)
@@ -767,20 +895,12 @@ class FirestoreRepository:
             txn.set(token_ref, updated_token)
             txn.set(
                 counter_ref,
-                {"status": "busy", "current_token_id": token_doc_id},
+                {"busy": True, "current_token_id": token_doc_id},
                 merge=True,
             )
             return (True, {**updated_token, "_doc_id": token_doc_id})
 
         return _txn(transaction)
-
-    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
-        now_ts = int(now.timestamp())
-        snap = self._qr_nonces.document(nonce_key).get()
-        if not snap.exists:
-            return False
-        existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
-        return existing_exp > now_ts
 
     def skip_token_atomic(self, counter_id: str, now: datetime) -> dict[str, Any]:
         counter_ref = self._counters.document(counter_id)
@@ -811,18 +931,13 @@ class FirestoreRepository:
 
             updated_token = {**token, "status": "skipped", "skipped_at": now_iso}
             txn.set(token_ref, updated_token)
-            txn.set(counter_ref, {"status": "idle", "current_token_id": None}, merge=True)
+            patch: dict[str, Any] = {"busy": False, "current_token_id": None}
+            if counter.get("status") == "busy":
+                patch["status"] = "active"
+            txn.set(counter_ref, patch, merge=True)
             return {**updated_token, "_doc_id": token_doc_id}
 
         return _txn(transaction)
-
-    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
-        now_ts = int(now.timestamp())
-        snap = self._qr_nonces.document(nonce_key).get()
-        if not snap.exists:
-            return False
-        existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
-        return existing_exp > now_ts
 
     def complete_token_atomic(
         self, counter_id: str, now: datetime, eta_window: int
@@ -853,7 +968,6 @@ class FirestoreRepository:
                     f"Cannot complete token with status '{token.get('status')}'.",
                 )
 
-            # Duration = completed_at - called_at (includes the user's walk to the counter).
             called_at = (
                 parse_iso_utc(token.get("called_at"))
                 or parse_iso_utc(token.get("joined_at"))
@@ -876,18 +990,13 @@ class FirestoreRepository:
             updated_token = {**token, "status": "done", "completed_at": now_iso}
             txn.set(stats_ref, {"recent_durations": recent}, merge=True)
             txn.set(token_ref, updated_token)
-            txn.set(counter_ref, {"status": "idle", "current_token_id": None}, merge=True)
+            patch: dict[str, Any] = {"busy": False, "current_token_id": None}
+            if counter.get("status") == "busy":
+                patch["status"] = "active"
+            txn.set(counter_ref, patch, merge=True)
             return {**updated_token, "_doc_id": token_doc_id}
 
         return _txn(transaction)
-
-    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
-        now_ts = int(now.timestamp())
-        snap = self._qr_nonces.document(nonce_key).get()
-        if not snap.exists:
-            return False
-        existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
-        return existing_exp > now_ts
 
     def expire_called_token_atomic(
         self, token_doc_id: str, now: datetime, grace_seconds: int
@@ -915,25 +1024,16 @@ class FirestoreRepository:
                 if counter_snap is not None and counter_snap.exists:
                     counter = counter_snap.to_dict() or {}
                     if counter.get("current_token_id") == token_doc_id:
-                        txn.set(
-                            counter_ref,
-                            {"status": "idle", "current_token_id": None},
-                            merge=True,
-                        )
+                        patch: dict[str, Any] = {"busy": False, "current_token_id": None}
+                        if counter.get("status") == "busy":
+                            patch["status"] = "active"
+                        txn.set(counter_ref, patch, merge=True)
 
             updated_token = {**token, "status": "skipped", "skipped_at": now_iso}
             txn.set(token_ref, updated_token)
             return {**updated_token, "_doc_id": token_doc_id}
 
         return _txn(transaction)
-
-    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
-        now_ts = int(now.timestamp())
-        snap = self._qr_nonces.document(nonce_key).get()
-        if not snap.exists:
-            return False
-        existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
-        return existing_exp > now_ts
 
     def mark_token_alerted_atomic(self, token_doc_id: str) -> bool:
         token_ref = self._tokens.document(token_doc_id)
@@ -951,14 +1051,6 @@ class FirestoreRepository:
             return True
 
         return _txn(transaction)
-
-    def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
-        now_ts = int(now.timestamp())
-        snap = self._qr_nonces.document(nonce_key).get()
-        if not snap.exists:
-            return False
-        existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
-        return existing_exp > now_ts
 
     def consume_qr_nonce_atomic(
         self, nonce_key: str, expires_at_ts: int, now: datetime
@@ -994,6 +1086,24 @@ class FirestoreRepository:
         existing_exp = int((snap.to_dict() or {}).get("expires_at_ts", 0))
         return existing_exp > now_ts
 
+    def append_audit_log(self, entry: dict[str, Any]) -> dict[str, Any]:
+        payload = {
+            "actor": str(entry.get("actor") or "").strip().lower(),
+            "role": str(entry.get("role") or ""),
+            "org_id": entry.get("org_id"),
+            "action": str(entry.get("action") or ""),
+            "target": str(entry.get("target") or ""),
+            "at": to_iso_utc(entry.get("at") or utc_now()),
+        }
+        self._audit_log.add(payload)
+        return payload
+
+    def list_audit_logs(self, org_id: str | None = None) -> list[dict[str, Any]]:
+        if org_id is not None:
+            query = self._audit_log.where(filter=FieldFilter("org_id", "==", org_id))
+            return [snap.to_dict() for snap in query.stream()]
+        return [snap.to_dict() for snap in self._audit_log.stream()]
+
 
 class FakeRepository:
     """Thread-safe in-memory repository for pytest (simulates Firestore semantics)."""
@@ -1011,6 +1121,8 @@ class FakeRepository:
         self.token_sequences: dict[str, dict[str, int]] = {}
         self.service_stats: dict[str, dict[str, Any]] = {}
         self.qr_nonces: dict[str, int] = {}
+        self.audit_logs: list[dict[str, Any]] = []
+        self.write_ops: int = 0
 
     def get_user(self, email: str) -> dict[str, Any] | None:
         with self._lock:
@@ -1030,6 +1142,7 @@ class FakeRepository:
                 "created_at": to_iso_utc(utc_now()),
             }
             self.users[normalized] = user_doc
+            self.write_ops += 1
             return deepcopy(user_doc)
 
     def upsert_user(self, user: dict[str, Any]) -> dict[str, Any]:
@@ -1045,7 +1158,35 @@ class FakeRepository:
                     user.get("created_at") or existing.get("created_at") or utc_now()
                 ),
             }
+            for field in ("display_name", "consent_at", "consent_version"):
+                if field in user and user[field] is not None:
+                    merged[field] = user[field]
             self.users[normalized] = merged
+            self.write_ops += 1
+            return deepcopy(merged)
+
+    def update_user_profile(
+        self, email: str, display_name: str, consent_at: str, consent_version: str
+    ) -> dict[str, Any]:
+        normalized = email.strip().lower()
+        with self._lock:
+            existing = self.users.get(
+                normalized,
+                {
+                    "email": normalized,
+                    "role": "user",
+                    "strikes": 0,
+                    "created_at": to_iso_utc(utc_now()),
+                },
+            )
+            merged = {
+                **existing,
+                "display_name": display_name,
+                "consent_at": consent_at,
+                "consent_version": consent_version,
+            }
+            self.users[normalized] = merged
+            self.write_ops += 1
             return deepcopy(merged)
 
     def get_otp(self, email: str) -> dict[str, Any] | None:
@@ -1056,10 +1197,12 @@ class FakeRepository:
     def save_otp(self, email: str, record: dict[str, Any]) -> None:
         with self._lock:
             self.otps[email.strip().lower()] = deepcopy(record)
+            self.write_ops += 1
 
     def delete_otp(self, email: str) -> None:
         with self._lock:
             self.otps.pop(email.strip().lower(), None)
+            self.write_ops += 1
 
     def list_orgs(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -1073,9 +1216,50 @@ class FakeRepository:
     def upsert_org(self, org: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             existing = self.orgs.get(org["id"], {})
-            merged = {**existing, **deepcopy(org)}
+            defaults = {"status": "active", "qr_enabled": True, "qr_version": 1, "city": ""}
+            merged = {**defaults, **existing, **deepcopy(org)}
             self.orgs[org["id"]] = merged
+            self.write_ops += 1
             return deepcopy(merged)
+
+    def create_org_atomic(self, org: dict[str, Any]) -> dict[str, Any]:
+        org_id = str(org["id"]).strip()
+        with self._lock:
+            if org_id in self.orgs:
+                raise ApiError(409, "ORG_EXISTS", f"Organization '{org_id}' already exists.")
+            payload = {
+                "status": "active",
+                "qr_enabled": True,
+                "qr_version": 1,
+                "city": "",
+                **deepcopy(org),
+                "id": org_id,
+            }
+            self.orgs[org_id] = payload
+            self.write_ops += 1
+            return deepcopy(payload)
+
+    def patch_org(self, org_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
+        with self._lock:
+            existing = self.orgs.get(org_id)
+            if existing is None:
+                return None
+            merged = {**existing, **deepcopy(updates)}
+            self.orgs[org_id] = merged
+            self.write_ops += 1
+            return deepcopy(merged)
+
+    def increment_org_qr_version(self, org_id: str, now: datetime) -> dict[str, Any]:
+        now_iso = to_iso_utc(now)
+        with self._lock:
+            existing = self.orgs.get(org_id)
+            if existing is None:
+                raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+            next_version = int(existing.get("qr_version") or 1) + 1
+            updated = {**existing, "qr_version": next_version, "updated_at": now_iso}
+            self.orgs[org_id] = updated
+            self.write_ops += 1
+            return deepcopy(updated)
 
     def list_org_services(
         self, org_id: str, include_inactive: bool = False
@@ -1101,13 +1285,12 @@ class FakeRepository:
                 "org_id": org_id,
             }
             svc_map[doc_id] = merged
+            self.write_ops += 1
             return deepcopy(merged)
 
     def list_staff_users(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [
-                deepcopy(u) for u in self.users.values() if u.get("role") == "staff"
-            ]
+            return [deepcopy(u) for u in self.users.values() if u.get("role") == "staff"]
 
     def get_staff_allowlist_entry(self, email: str) -> dict[str, Any] | None:
         normalized = email.strip().lower()
@@ -1122,19 +1305,28 @@ class FakeRepository:
                 for _, d in sorted(self.staff_allowlist.items(), key=lambda kv: kv[0])
             ]
 
-    def upsert_staff_allowlist_entry(
-        self, entry: dict[str, Any]
-    ) -> dict[str, Any]:
+    def upsert_staff_allowlist_entry(self, entry: dict[str, Any]) -> dict[str, Any]:
         normalized = str(entry["email"]).strip().lower()
         with self._lock:
             existing = self.staff_allowlist.get(normalized, {})
-            merged = {
-                **existing,
-                **deepcopy(entry),
-                "email": normalized,
-            }
+            merged = {**existing, **deepcopy(entry), "email": normalized}
             self.staff_allowlist[normalized] = merged
+            self.write_ops += 1
             return deepcopy(merged)
+
+    def create_staff_allowlist_entry_atomic(self, entry: dict[str, Any]) -> dict[str, Any]:
+        normalized = str(entry["email"]).strip().lower()
+        with self._lock:
+            if normalized in self.staff_allowlist:
+                raise ApiError(
+                    409,
+                    "EMAIL_EXISTS",
+                    f"'{normalized}' is already registered on the staff allowlist.",
+                )
+            payload = {**deepcopy(entry), "email": normalized}
+            self.staff_allowlist[normalized] = payload
+            self.write_ops += 1
+            return deepcopy(payload)
 
     def patch_staff_allowlist_entry(
         self, email: str, updates: dict[str, Any]
@@ -1146,6 +1338,7 @@ class FakeRepository:
                 return None
             merged = {**existing, **deepcopy(updates), "email": normalized}
             self.staff_allowlist[normalized] = merged
+            self.write_ops += 1
             return deepcopy(merged)
 
     def list_org_staff(
@@ -1178,6 +1371,7 @@ class FakeRepository:
                 ),
             }
             staff_map[doc_id] = merged
+            self.write_ops += 1
             return deepcopy(merged)
 
     def get_staff_membership_state(self, email: str) -> dict[str, bool]:
@@ -1218,16 +1412,7 @@ class FakeRepository:
                 "added_at": now_iso,
             }
             staff_map[normalized] = doc
-            existing_user = self.users.get(normalized)
-            if existing_user is not None:
-                existing_user["role"] = "staff"
-            else:
-                self.users[normalized] = {
-                    "email": normalized,
-                    "role": "staff",
-                    "strikes": 0,
-                    "created_at": now_iso,
-                }
+            self.write_ops += 1
             return deepcopy(doc)
 
     def deactivate_org_staff_atomic(
@@ -1237,9 +1422,7 @@ class FakeRepository:
         now_iso = to_iso_utc(now)
         with self._lock:
             staff_map = self.org_staff.get(org_id, {})
-            active_docs = [
-                d for d in staff_map.values() if d.get("active", True) is not False
-            ]
+            active_docs = [d for d in staff_map.values() if d.get("active", True) is not False]
             target = next(
                 (
                     d
@@ -1250,29 +1433,14 @@ class FakeRepository:
                 None,
             )
             if target is None:
-                raise ApiError(
-                    404,
-                    "STAFF_NOT_FOUND",
-                    f"Active staff member '{key}' not found.",
-                )
+                raise ApiError(404, "STAFF_NOT_FOUND", f"Active staff member '{key}' not found.")
             if target.get("role") == "manager":
                 active_managers = [d for d in active_docs if d.get("role") == "manager"]
                 if len(active_managers) <= 1:
-                    raise ApiError(
-                        409,
-                        "LAST_MANAGER",
-                        "Cannot remove the last remaining manager.",
-                    )
+                    raise ApiError(409, "LAST_MANAGER", "Cannot remove the last remaining manager.")
             target["active"] = False
             target["removed_at"] = now_iso
-            target_email = str(target["email"]).strip().lower()
-
-            still_active = any(
-                (m.get(target_email) or {}).get("active", False)
-                for m in self.org_staff.values()
-            )
-            if not still_active and target_email in self.users:
-                self.users[target_email]["role"] = "user"
+            self.write_ops += 1
             return deepcopy(target)
 
     def get_counter(self, counter_id: str) -> dict[str, Any] | None:
@@ -1282,21 +1450,22 @@ class FakeRepository:
 
     def list_counters_for_org(self, org_id: str) -> list[dict[str, Any]]:
         with self._lock:
-            return [
-                deepcopy(c) for c in self.counters.values() if c.get("org_id") == org_id
-            ]
+            return [deepcopy(c) for c in self.counters.values() if c.get("org_id") == org_id]
 
     def list_busy_counters(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [
-                deepcopy(c) for c in self.counters.values() if c.get("status") == "busy"
-            ]
+            return [deepcopy(c) for c in self.counters.values() if is_counter_busy(c)]
 
     def upsert_counter(self, counter: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             existing = self.counters.get(counter["id"], {})
             merged = {**existing, **deepcopy(counter)}
+            if merged.get("status") in ("idle", "busy"):
+                merged["busy"] = merged["status"] == "busy"
+                merged["status"] = "active"
+            merged.setdefault("name", merged.get("label") or counter["id"])
             self.counters[counter["id"]] = merged
+            self.write_ops += 1
             return deepcopy(merged)
 
     def create_counter_atomic(
@@ -1306,74 +1475,99 @@ class FakeRepository:
         service: str,
         label: str | None,
         now: datetime,
+        status: str = "active",
     ) -> dict[str, Any]:
         now_iso = to_iso_utc(now)
+        display_name = label or counter_id
         with self._lock:
             if counter_id in self.counters:
-                raise ApiError(
-                    409,
-                    "COUNTER_EXISTS",
-                    f"Counter '{counter_id}' already exists.",
-                )
+                raise ApiError(409, "COUNTER_EXISTS", f"Counter '{counter_id}' already exists.")
             doc: dict[str, Any] = {
                 "id": counter_id,
                 "org_id": org_id,
                 "service": service,
-                "status": "idle",
-                "active": True,
+                "name": display_name,
+                "label": display_name,
+                "status": "paused" if status == "paused" else "active",
+                "active": status != "paused",
+                "busy": False,
                 "current_token_id": None,
                 "created_at": now_iso,
+                "updated_at": now_iso,
             }
-            if label:
-                doc["label"] = label
             self.counters[counter_id] = doc
+            self.write_ops += 1
             return deepcopy(doc)
 
-    def deactivate_counter_atomic(
-        self, org_id: str, counter_id: str, now: datetime
+    def update_counter_atomic(
+        self, org_id: str, counter_id: str, updates: dict[str, Any], now: datetime
     ) -> dict[str, Any]:
         now_iso = to_iso_utc(now)
         with self._lock:
             counter = self.counters.get(counter_id)
-            if counter is None or counter.get("org_id") != org_id:
-                raise ApiError(
-                    404,
-                    "COUNTER_NOT_FOUND",
-                    f"Counter '{counter_id}' not found.",
-                )
+            if counter is None:
+                raise ApiError(404, "COUNTER_NOT_FOUND", f"Counter '{counter_id}' not found.")
+            if counter.get("org_id") != org_id:
+                raise ApiError(404, "NOT_FOUND", "Resource not found.")
+            if "name" in updates and updates["name"] is not None:
+                counter["name"] = updates["name"]
+                counter["label"] = updates["name"]
+            if "service" in updates and updates["service"] is not None:
+                counter["service"] = updates["service"]
+            if "status" in updates and updates["status"] is not None:
+                counter["status"] = updates["status"]
+                counter["active"] = updates["status"] != "paused"
+            counter["updated_at"] = now_iso
+            self.write_ops += 1
+            return deepcopy(counter)
+
+    def delete_counter_atomic(
+        self, org_id: str, counter_id: str, now: datetime
+    ) -> dict[str, Any]:
+        with self._lock:
+            counter = self.counters.get(counter_id)
+            if counter is None:
+                raise ApiError(404, "COUNTER_NOT_FOUND", f"Counter '{counter_id}' not found.")
+            if counter.get("org_id") != org_id:
+                raise ApiError(404, "NOT_FOUND", "Resource not found.")
             token_doc_id = counter.get("current_token_id")
-            if counter.get("status") == "busy" or token_doc_id is not None:
+            if is_counter_busy(counter) or token_doc_id is not None:
                 token_active = True
                 if token_doc_id:
                     token = self.tokens.get(str(token_doc_id))
                     token_active = (
-                        token is not None
-                        and token.get("status") in ACTIVE_TOKEN_STATUSES
+                        token is not None and token.get("status") in ACTIVE_TOKEN_STATUSES
                     )
                 if token_active:
                     raise ApiError(
                         409,
                         "COUNTER_BUSY",
-                        f"Counter '{counter_id}' is currently serving a token.",
+                        f"Counter '{counter_id}' is currently holding an active token.",
                     )
-            counter["status"] = "closed"
-            counter["active"] = False
-            counter["current_token_id"] = None
-            counter["closed_at"] = now_iso
-            return deepcopy(counter)
+            removed = deepcopy(self.counters.pop(counter_id))
+            self.write_ops += 1
+            return removed
+
+    def deactivate_counter_atomic(
+        self, org_id: str, counter_id: str, now: datetime
+    ) -> dict[str, Any]:
+        return self.delete_counter_atomic(org_id, counter_id, now)
 
     def heal_orphaned_counter_atomic(self, counter_id: str) -> bool:
         with self._lock:
             counter = self.counters.get(counter_id)
-            if counter is None or counter.get("status") != "busy":
+            if counter is None or not is_counter_busy(counter):
                 return False
             token_doc_id = counter.get("current_token_id")
             if token_doc_id:
                 token = self.tokens.get(str(token_doc_id))
                 if token is not None and token.get("status") in ACTIVE_TOKEN_STATUSES:
                     return False
-            counter["status"] = "idle"
+            counter["busy"] = False
             counter["current_token_id"] = None
+            if counter.get("status") == "busy":
+                counter["status"] = "active"
+            self.write_ops += 1
             return True
 
     def list_tokens_for_org(self, org_id: str) -> list[dict[str, Any]]:
@@ -1384,24 +1578,30 @@ class FakeRepository:
                 if t.get("org_id") == org_id
             ]
 
-    def list_today_active_tokens(
-        self, org_id: str, service: str, now: datetime
+    def list_today_tokens_for_org(
+        self, org_id: str, now: datetime
     ) -> list[dict[str, Any]]:
-        date_str = now.astimezone(timezone.utc).strftime("%Y%m%d")
+        day_str = now.astimezone(timezone.utc).strftime("%Y%m%d")
         iso_prefix = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
         with self._lock:
             result: list[dict[str, Any]] = []
             for doc_id, t in self.tokens.items():
-                if (
-                    t.get("org_id") == org_id
-                    and t.get("service") == service
-                    and t.get("status") in ACTIVE_TOKEN_STATUSES
-                ):
-                    doc_date = t.get("date")
-                    joined = str(t.get("joined_at") or "")
-                    if doc_date == date_str or (doc_date is None and joined.startswith(iso_prefix)):
-                        result.append({**deepcopy(t), "_doc_id": doc_id})
+                if t.get("org_id") != org_id:
+                    continue
+                doc_day = t.get("day") or t.get("date")
+                joined = str(t.get("joined_at") or "")
+                if doc_day == day_str or (doc_day is None and joined.startswith(iso_prefix)):
+                    result.append({**deepcopy(t), "_doc_id": doc_id})
             return result
+
+    def list_today_active_tokens(
+        self, org_id: str, service: str, now: datetime
+    ) -> list[dict[str, Any]]:
+        return [
+            tok
+            for tok in self.list_today_tokens_for_org(org_id, now)
+            if tok.get("service") == service and tok.get("status") in ACTIVE_TOKEN_STATUSES
+        ]
 
     def list_called_tokens(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -1423,11 +1623,19 @@ class FakeRepository:
             return None
 
     def create_token_atomic(
-        self, user_email: str, org_id: str, service: str, now: datetime
+        self,
+        user_email: str,
+        org_id: str,
+        service: str,
+        now: datetime,
+        *,
+        presence: str = "unverified",
+        qr_src: str | None = None,
+        customer_label: str | None = None,
     ) -> dict[str, Any]:
         normalized = user_email.strip().lower()
-        date_str = now.astimezone(timezone.utc).strftime("%Y%m%d")
-        seq_key = f"{org_id}_{service}_{date_str}"
+        day_str = now.astimezone(timezone.utc).strftime("%Y%m%d")
+        seq_key = f"{org_id}_{service}_{day_str}"
         now_iso = to_iso_utc(now)
 
         with self._lock:
@@ -1447,20 +1655,25 @@ class FakeRepository:
             seq_doc["last_number"] = next_number
 
             doc_id = f"{seq_key}_{next_number:03d}"
-            token_doc = {
+            token_doc: dict[str, Any] = {
                 "id": doc_id,
                 "user_email": normalized,
                 "org_id": org_id,
                 "service": service,
-                "date": date_str,
+                "day": day_str,
+                "date": day_str,
                 "number": next_number,
                 "status": "waiting",
                 "counter": None,
                 "alerted": False,
+                "presence": presence,
+                "qr_src": qr_src,
+                "customer_label": customer_label,
                 "joined_at": now_iso,
                 "created_at": now_iso,
             }
             self.tokens[doc_id] = token_doc
+            self.write_ops += 1
             return {**deepcopy(token_doc), "_doc_id": doc_id}
 
     def delete_active_token_for_user(self, email: str) -> dict[str, Any] | None:
@@ -1475,10 +1688,13 @@ class FakeRepository:
                     if token.get("status") in ("called", "serving") and counter_id:
                         counter = self.counters.get(str(counter_id))
                         if counter is not None and counter.get("current_token_id") == doc_id:
-                            counter["status"] = "idle"
+                            counter["busy"] = False
                             counter["current_token_id"] = None
+                            if counter.get("status") == "busy":
+                                counter["status"] = "active"
                     removed = {**deepcopy(token), "_doc_id": doc_id}
                     del self.tokens[doc_id]
+                    self.write_ops += 1
                     return removed
             return None
 
@@ -1495,9 +1711,9 @@ class FakeRepository:
             counter = self.counters.get(counter_id)
             if counter is None:
                 raise ApiError(404, "COUNTER_NOT_FOUND", f"Counter '{counter_id}' not found.")
-            if counter.get("status") == "closed":
-                raise ApiError(409, "COUNTER_CLOSED", f"Counter '{counter_id}' is closed.")
-            if counter.get("status") == "busy" or counter.get("current_token_id") is not None:
+            if is_counter_paused(counter):
+                raise ApiError(409, "COUNTER_PAUSED", f"Counter '{counter_id}' is paused.")
+            if is_counter_busy(counter):
                 raise ApiError(409, "COUNTER_BUSY", f"Counter '{counter_id}' is busy.")
 
             token = self.tokens.get(token_doc_id)
@@ -1512,8 +1728,9 @@ class FakeRepository:
             token["status"] = "called"
             token["counter"] = counter_id
             token["called_at"] = now_iso
-            counter["status"] = "busy"
+            counter["busy"] = True
             counter["current_token_id"] = token_doc_id
+            self.write_ops += 1
             return (True, {**deepcopy(token), "_doc_id": token_doc_id})
 
     def skip_token_atomic(self, counter_id: str, now: datetime) -> dict[str, Any]:
@@ -1538,8 +1755,11 @@ class FakeRepository:
 
             token["status"] = "skipped"
             token["skipped_at"] = now_iso
-            counter["status"] = "idle"
+            counter["busy"] = False
             counter["current_token_id"] = None
+            if counter.get("status") == "busy":
+                counter["status"] = "active"
+            self.write_ops += 1
             return {**deepcopy(token), "_doc_id": token_doc_id}
 
     def complete_token_atomic(
@@ -1564,7 +1784,6 @@ class FakeRepository:
                     f"Cannot complete token with status '{token.get('status')}'.",
                 )
 
-            # Duration = completed_at - called_at (includes the user's walk to the counter).
             called_at = (
                 parse_iso_utc(token.get("called_at"))
                 or parse_iso_utc(token.get("joined_at"))
@@ -1581,8 +1800,11 @@ class FakeRepository:
 
             token["status"] = "done"
             token["completed_at"] = now_iso
-            counter["status"] = "idle"
+            counter["busy"] = False
             counter["current_token_id"] = None
+            if counter.get("status") == "busy":
+                counter["status"] = "active"
+            self.write_ops += 1
             return {**deepcopy(token), "_doc_id": token_doc_id}
 
     def expire_called_token_atomic(
@@ -1601,11 +1823,14 @@ class FakeRepository:
             if counter_id and counter_id in self.counters:
                 counter = self.counters[counter_id]
                 if counter.get("current_token_id") == token_doc_id:
-                    counter["status"] = "idle"
+                    counter["busy"] = False
                     counter["current_token_id"] = None
+                    if counter.get("status") == "busy":
+                        counter["status"] = "active"
 
             token["status"] = "skipped"
             token["skipped_at"] = now_iso
+            self.write_ops += 1
             return {**deepcopy(token), "_doc_id": token_doc_id}
 
     def mark_token_alerted_atomic(self, token_doc_id: str) -> bool:
@@ -1618,6 +1843,7 @@ class FakeRepository:
             ):
                 return False
             token["alerted"] = True
+            self.write_ops += 1
             return True
 
     def consume_qr_nonce_atomic(
@@ -1629,6 +1855,7 @@ class FakeRepository:
             if existing_exp is not None and existing_exp > now_ts:
                 return False
             self.qr_nonces[nonce_key] = int(expires_at_ts)
+            self.write_ops += 1
             return True
 
     def is_qr_nonce_consumed(self, nonce_key: str, now: datetime) -> bool:
@@ -1636,3 +1863,23 @@ class FakeRepository:
         with self._lock:
             existing_exp = self.qr_nonces.get(nonce_key)
             return existing_exp is not None and existing_exp > now_ts
+
+    def append_audit_log(self, entry: dict[str, Any]) -> dict[str, Any]:
+        payload = {
+            "actor": str(entry.get("actor") or "").strip().lower(),
+            "role": str(entry.get("role") or ""),
+            "org_id": entry.get("org_id"),
+            "action": str(entry.get("action") or ""),
+            "target": str(entry.get("target") or ""),
+            "at": to_iso_utc(entry.get("at") or utc_now()),
+        }
+        with self._lock:
+            self.audit_logs.append(deepcopy(payload))
+            self.write_ops += 1
+            return deepcopy(payload)
+
+    def list_audit_logs(self, org_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if org_id is not None:
+                return [deepcopy(item) for item in self.audit_logs if item.get("org_id") == org_id]
+            return [deepcopy(item) for item in self.audit_logs]

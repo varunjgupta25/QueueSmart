@@ -14,9 +14,13 @@ SEED_ORG = {
     "id": "org-mumbai-main",
     "name": "Demo Bank — Mumbai Main Branch",
     "type": "bank",
+    "city": "Mumbai",
     "lat": 19.0760,
     "lng": 72.8777,
     "radius_m": 25,
+    "status": "active",
+    "qr_enabled": True,
+    "qr_version": 1,
 }
 
 SEED_COUNTERS = [
@@ -24,21 +28,33 @@ SEED_COUNTERS = [
         "id": "counter-mumbai-cash-1",
         "org_id": SEED_ORG["id"],
         "service": "cash",
-        "status": "idle",
+        "name": "Cash Desk 1",
+        "label": "Cash Desk 1",
+        "status": "active",
+        "active": True,
+        "busy": False,
         "current_token_id": None,
     },
     {
         "id": "counter-mumbai-loan-1",
         "org_id": SEED_ORG["id"],
         "service": "loan",
-        "status": "idle",
+        "name": "Loan Desk 1",
+        "label": "Loan Desk 1",
+        "status": "active",
+        "active": True,
+        "busy": False,
         "current_token_id": None,
     },
     {
         "id": "counter-mumbai-kyc-1",
         "org_id": SEED_ORG["id"],
         "service": "kyc",
-        "status": "idle",
+        "name": "KYC Desk 1",
+        "label": "KYC Desk 1",
+        "status": "active",
+        "active": True,
+        "busy": False,
         "current_token_id": None,
     },
 ]
@@ -53,7 +69,7 @@ SEED_STAFF_USER = {
 def seed_database(
     repo: QueueRepository, overwrite_org: bool = False
 ) -> dict[str, object]:
-    """Idempotently seed 1 sample demo branch (supports banks, clinics, offices, etc.), 3 default counters, and 1 staff user."""
+    """Idempotently seed 1 sample demo branch, 3 default counters, and 1 manager allowlist entry."""
     existing_org = repo.get_org(SEED_ORG["id"])
     if existing_org is None or overwrite_org:
         org = repo.upsert_org(SEED_ORG)
@@ -62,22 +78,24 @@ def seed_database(
 
     counters = [repo.upsert_counter(counter) for counter in SEED_COUNTERS]
     now = utc_now()
+    now_iso = to_iso_utc(now)
     staff = repo.upsert_user(
         {
             **SEED_STAFF_USER,
-            "created_at": to_iso_utc(now),
+            "created_at": now_iso,
         }
     )
-    repo.upsert_org_staff_member(
-        SEED_ORG["id"],
+    repo.upsert_staff_allowlist_entry(
         {
-            "id": SEED_STAFF_USER["email"],
             "email": SEED_STAFF_USER["email"],
-            "org_id": SEED_ORG["id"],
             "role": "manager",
-            "active": True,
-            "added_at": to_iso_utc(now),
-        },
+            "org_id": SEED_ORG["id"],
+            "status": "active",
+            "created_by": "seed",
+            "created_at": now_iso,
+            "updated_at": now_iso,
+            "expires_at": None,
+        }
     )
     return {
         "org": org,

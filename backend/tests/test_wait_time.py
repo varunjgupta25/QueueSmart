@@ -98,7 +98,7 @@ def test_endpoints_and_ws_expose_wait_metrics_and_ignore_outlier_completions():
     app.dependency_overrides[get_repo] = lambda: repo
 
     t0 = datetime.now(timezone.utc).replace(microsecond=0)
-    qr = queue_engine.get_org_qr(repo, SEED_ORG["id"], now=lambda: t0)["qr_token"]
+    qr = queue_engine.get_manager_qr(repo, SEED_ORG["id"], now=lambda: t0)["qr_token"]
 
     # Record 3 valid 120s completions + 1 outlier 5s completion + 1 outlier 3600s completion
     for idx, dur in enumerate([120, 120, 120, 5, 3600]):

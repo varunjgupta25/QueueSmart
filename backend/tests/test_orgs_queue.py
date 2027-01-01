@@ -34,7 +34,18 @@ def test_orgs_and_services_endpoints_match_contract():
     with TestClient(app) as client:
         orgs_res = client.get("/api/orgs", headers=_auth_header("u1@test.com"))
         assert orgs_res.status_code == 200
-        assert orgs_res.json() == [SEED_ORG]
+        assert orgs_res.json() == [
+            {
+                "id": SEED_ORG["id"],
+                "name": SEED_ORG["name"],
+                "type": SEED_ORG["type"],
+                "city": SEED_ORG["city"],
+                "lat": SEED_ORG["lat"],
+                "lng": SEED_ORG["lng"],
+                "radius_m": SEED_ORG["radius_m"],
+                "status": "active",
+            }
+        ]
 
         svc_res = client.get(
             f"/api/orgs/{SEED_ORG['id']}/services",
@@ -66,23 +77,23 @@ def test_queue_join_me_leave_and_duplicate_join_409():
     with TestClient(app) as client:
         assert client.get("/api/queue/me", headers=u1_headers).json() is None
 
+        qr_token = queue_engine.get_manager_qr(repo, SEED_ORG["id"])["qr_token"]
+
         bad_org = client.post(
             "/api/queue/join",
             headers=u1_headers,
-            json={"org_id": "unknown", "service": "cash", "lat": 19.076, "lng": 72.8777, "qr_token": "x"},
+            json={"org_id": "unknown", "service": "cash", "lat": 19.076, "lng": 72.8777, "qr_token": qr_token},
         )
-        assert bad_org.status_code == 404
-        assert bad_org.json()["code"] == "ORG_NOT_FOUND"
+        assert bad_org.status_code == 403
+        assert bad_org.json()["code"] == "QR_INVALID"
 
         bad_svc = client.post(
             "/api/queue/join",
             headers=u1_headers,
-            json={"org_id": SEED_ORG["id"], "service": "forex", "lat": 19.076, "lng": 72.8777, "qr_token": "x"},
+            json={"org_id": SEED_ORG["id"], "service": "forex", "lat": 19.076, "lng": 72.8777, "qr_token": qr_token},
         )
         assert bad_svc.status_code == 404
         assert bad_svc.json()["code"] == "SERVICE_NOT_FOUND"
-
-        qr_token = queue_engine.get_org_qr(repo, SEED_ORG["id"])["qr_token"]
 
         join1 = client.post(
             "/api/queue/join",
@@ -101,6 +112,7 @@ def test_queue_join_me_leave_and_duplicate_join_409():
             "position",
             "eta_minutes",
             "counter",
+            "presence",
             "joined_at",
         }
         assert tok1["number"] == 1
@@ -108,6 +120,7 @@ def test_queue_join_me_leave_and_duplicate_join_409():
         assert tok1["position"] == 1
         assert tok1["eta_minutes"] == 0
         assert tok1["counter"] is None
+        assert tok1["presence"] == "verified"
 
         dup_join = client.post(
             "/api/queue/join",
@@ -156,7 +169,7 @@ def test_concurrent_joins_allocate_distinct_token_numbers():
     seed_database(repo)
     app.dependency_overrides[get_repo] = lambda: repo
 
-    qr_token = queue_engine.get_org_qr(repo, SEED_ORG["id"])["qr_token"]
+    qr_token = queue_engine.get_manager_qr(repo, SEED_ORG["id"])["qr_token"]
     barrier = threading.Barrier(2)
     payload = {
         "org_id": SEED_ORG["id"],

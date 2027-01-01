@@ -1,21 +1,44 @@
+from collections import deque
 from collections.abc import Callable
 from datetime import datetime, timezone
 import math
 import re
+import threading
+import time
 from typing import Any
 
 from app.config import (
+    CONSENT_VERSION,
+    COUNTER_QR_RATE_LIMIT_SECONDS,
     DEFAULT_SERVICE_SECONDS,
     ETA_WINDOW,
     GRACE_SECONDS,
+    JOIN_COOLDOWN_SECONDS,
+    JOIN_FAILURE_THRESHOLD,
+    JOIN_FAILURE_WINDOW_SECONDS,
+    JOIN_RATE_LIMIT_MAX_ATTEMPTS,
+    JOIN_RATE_LIMIT_WINDOW_SECONDS,
+    MAX_COUNTERS_PER_ORG,
+    MAX_REJECT_ACCURACY_METERS,
     QR_ROTATION_SECONDS,
+    UNVERIFIED_RADIUS_METERS,
+    VERIFIED_RADIUS_METERS,
     get_settings,
 )
 from app.errors import ApiError
 from app.events import notify
-from app.repo import ACTIVE_TOKEN_STATUSES, QueueRepository, parse_iso_utc, to_iso_utc, utc_now
-from app.security import create_qr_token, verify_qr_token
-from app.services.staff_auth import get_env_staff_emails
+from app.realtime.manager import mask_email_for_label, sanitize_token_for_staff
+from app.repo import (
+    ACTIVE_TOKEN_STATUSES,
+    QueueRepository,
+    is_counter_busy,
+    is_counter_paused,
+    parse_iso_utc,
+    to_iso_utc,
+    utc_now,
+)
+from app.security import create_entrance_qr_token, verify_entrance_qr_token
+from app.services.staff_auth import get_cached_org, invalidate_principal_cache
 from app.services.wait_time import compute_avg_service_seconds, estimate_wait
 
 _MAX_CALL_NEXT_RETRIES = 10
@@ -26,6 +49,106 @@ _SERVICE_LABELS = {
     "kyc": "KYC Verification",
     "account": "Account Opening",
 }
+_QR_OR_RANGE_FAILURE_CODES = frozenset(
+    {"QR_INVALID", "QR_EXPIRED", "QR_PAUSED", "ORG_SUSPENDED", "OUT_OF_RANGE"}
+)
+
+
+class _InProcessRateLimiter:
+    """In-process rate limiter & cooldown store (assumes a single backend server process)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._clock: Callable[[], float] = time.monotonic
+        self._join_attempts: dict[str, deque[float]] = {}
+        self._join_failures: dict[str, deque[float]] = {}
+        self._join_cooldown_until: dict[str, float] = {}
+        self._counter_qr_last: dict[tuple[str, str], float] = {}
+
+    def set_clock(self, clock: Callable[[], float] | None) -> None:
+        with self._lock:
+            self._clock = clock or time.monotonic
+
+    def reset(self) -> None:
+        with self._lock:
+            self._join_attempts.clear()
+            self._join_failures.clear()
+            self._join_cooldown_until.clear()
+            self._counter_qr_last.clear()
+
+    def check_and_record_join_attempt(self, user_email: str) -> None:
+        key = user_email.strip().lower()
+        now_m = self._clock()
+        with self._lock:
+            cooldown_until = self._join_cooldown_until.get(key)
+            if cooldown_until is not None:
+                if now_m < cooldown_until:
+                    retry_after = max(1, math.ceil(cooldown_until - now_m))
+                    raise ApiError(
+                        status_code=429,
+                        code="TOO_MANY_ATTEMPTS",
+                        message=(
+                            f"Too many failed check-in attempts. Please wait "
+                            f"{max(1, math.ceil(retry_after / 60))} minute(s) before trying again."
+                        ),
+                        headers={"Retry-After": str(retry_after)},
+                    )
+                self._join_cooldown_until.pop(key, None)
+
+            attempts = self._join_attempts.setdefault(key, deque())
+            cutoff = now_m - JOIN_RATE_LIMIT_WINDOW_SECONDS
+            while attempts and attempts[0] <= cutoff:
+                attempts.popleft()
+            if len(attempts) >= JOIN_RATE_LIMIT_MAX_ATTEMPTS:
+                retry_after = max(1, math.ceil((attempts[0] + JOIN_RATE_LIMIT_WINDOW_SECONDS) - now_m))
+                raise ApiError(
+                    status_code=429,
+                    code="TOO_MANY_ATTEMPTS",
+                    message="Too many queue join attempts. Please wait a moment and try again.",
+                    headers={"Retry-After": str(retry_after)},
+                )
+            attempts.append(now_m)
+
+    def record_join_failure(self, user_email: str) -> None:
+        key = user_email.strip().lower()
+        now_m = self._clock()
+        with self._lock:
+            failures = self._join_failures.setdefault(key, deque())
+            cutoff = now_m - JOIN_FAILURE_WINDOW_SECONDS
+            while failures and failures[0] <= cutoff:
+                failures.popleft()
+            failures.append(now_m)
+            if len(failures) >= JOIN_FAILURE_THRESHOLD:
+                self._join_cooldown_until[key] = now_m + JOIN_COOLDOWN_SECONDS
+                failures.clear()
+
+    def check_counter_qr_rate_limit(self, user_email: str, counter_id: str) -> None:
+        key = (user_email.strip().lower(), str(counter_id))
+        now_m = self._clock()
+        with self._lock:
+            last = self._counter_qr_last.get(key)
+            if last is not None:
+                elapsed = now_m - last
+                if elapsed < COUNTER_QR_RATE_LIMIT_SECONDS:
+                    retry_after = max(1, math.ceil(COUNTER_QR_RATE_LIMIT_SECONDS - elapsed))
+                    raise ApiError(
+                        status_code=429,
+                        code="TOO_MANY_REQUESTS",
+                        message="Counter QR refresh rate limit exceeded. Wait a few seconds.",
+                        headers={"Retry-After": str(retry_after)},
+                    )
+            self._counter_qr_last[key] = now_m
+
+
+_rate_limiter = _InProcessRateLimiter()
+
+
+def reset_rate_limiters() -> None:
+    _rate_limiter.reset()
+
+
+def set_rate_limiter_clock(clock: Callable[[], float] | None) -> None:
+    _rate_limiter.set_clock(clock)
 
 
 def _validate_coordinates(lat: float, lng: float) -> None:
@@ -40,92 +163,41 @@ def _validate_coordinates(lat: float, lng: float) -> None:
         raise ApiError(400, "INVALID_COORDINATES", "Invalid latitude or longitude.")
 
 
-def _validate_accuracy(accuracy: float | None) -> None:
-    if accuracy is None:
-        return
-    if not math.isfinite(accuracy) or accuracy < 0:
-        raise ApiError(400, "INVALID_COORDINATES", "Invalid GPS accuracy.")
-    max_accuracy = float(get_settings().qr_max_accuracy_meters)
-    if accuracy > max_accuracy:
+def _evaluate_presence_band(
+    lat: float | None,
+    lng: float | None,
+    accuracy_m: float | None,
+    branch_lat: float,
+    branch_lng: float,
+) -> str:
+    """Evaluate GPS presence band; returns 'verified'|'unverified' or raises OUT_OF_RANGE."""
+    if accuracy_m is not None:
+        if not math.isfinite(accuracy_m) or accuracy_m < 0:
+            raise ApiError(400, "INVALID_COORDINATES", "Invalid GPS accuracy.")
+
+    if lat is None or lng is None:
+        return "unverified"
+
+    _validate_coordinates(lat, lng)
+    distance_m = _haversine_meters(float(lat), float(lng), branch_lat, branch_lng)
+    acc = float(accuracy_m) if accuracy_m is not None else 0.0
+    effective_distance = max(0.0, distance_m - acc)
+
+    if effective_distance <= VERIFIED_RADIUS_METERS:
+        return "verified"
+    if effective_distance <= UNVERIFIED_RADIUS_METERS:
+        return "unverified"
+
+    if accuracy_m is None or acc <= MAX_REJECT_ACCURACY_METERS:
         raise ApiError(
             403,
-            "LOW_GPS_ACCURACY",
+            "OUT_OF_RANGE",
             (
-                f"GPS accuracy (±{accuracy:.0f}m) is too low for branch check-in "
-                f"(max ±{max_accuracy:.0f}m). Move to an open area or enable precise location."
+                f"You appear to be outside the {int(UNVERIFIED_RADIUS_METERS)}m branch "
+                f"perimeter (currently {distance_m:.0f}m away)."
             ),
         )
-
-
-def _format_radius_m(radius_m: float) -> int | float:
-    return int(radius_m) if float(radius_m).is_integer() else radius_m
-
-
-def _resolve_qr_geofence(
-    org: dict[str, Any], qr_payload: dict[str, Any]
-) -> tuple[float, float, float]:
-    configured_radius = float(get_settings().qr_geofence_radius_meters)
-    branch_lat = float(qr_payload["lat"]) if "lat" in qr_payload else float(org["lat"])
-    branch_lng = float(qr_payload["lng"]) if "lng" in qr_payload else float(org["lng"])
-    branch_radius = (
-        float(qr_payload["radius_m"])
-        if "radius_m" in qr_payload
-        else configured_radius
-    )
-    return branch_lat, branch_lng, branch_radius
-
-
-def _safe_nonce_doc_id(raw_key: str) -> str:
-    return re.sub(r"[^a-zA-Z0-9_.:-]", "_", raw_key)
-
-
-def _consume_qr_nonces(
-    repo: QueueRepository,
-    qr_payload: dict[str, Any],
-    user_email: str,
-    current_time: datetime,
-) -> None:
-    nonce = str(qr_payload.get("nonce") or "").strip()
-    if not nonce:
-        return
-    clean_email = user_email.strip().lower()
-    exp_ts = int(qr_payload.get("exp") or int(current_time.timestamp()) + 60)
-    grace = int(get_settings().qr_grace_seconds)
-    ttl_end = exp_ts + max(0, grace)
-    kind = str(qr_payload.get("kind") or "entrance")
-
-    if kind == "checkin":
-        if not repo.consume_qr_nonce_atomic(
-            _safe_nonce_doc_id(f"checkin:{nonce}"), ttl_end, current_time
-        ):
-            raise ApiError(
-                403,
-                "INVALID_QR",
-                "This check-in QR session has already been used. Please scan the live entrance display.",
-            )
-        parent_nonce = str(qr_payload.get("parent_nonce") or "").strip()
-        if parent_nonce:
-            if not repo.consume_qr_nonce_atomic(
-                _safe_nonce_doc_id(f"entrance:{parent_nonce}:{clean_email}"),
-                ttl_end,
-                current_time,
-            ):
-                raise ApiError(
-                    403,
-                    "INVALID_QR",
-                    "This entrance QR code was already used. Please scan the live entrance display.",
-                )
-    else:
-        if not repo.consume_qr_nonce_atomic(
-            _safe_nonce_doc_id(f"entrance:{nonce}:{clean_email}"),
-            ttl_end,
-            current_time,
-        ):
-            raise ApiError(
-                403,
-                "INVALID_QR",
-                "This entrance QR code was already used. Please scan the live entrance display.",
-            )
+    return "unverified"
 
 
 def _haversine_meters(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
@@ -162,25 +234,26 @@ def compute_eta_minutes(
     )["estimated_wait_minutes"]
 
 
-def _normalize_counter_status(counter: dict[str, Any]) -> str:
-    """Normalize counter status to contract values (handles legacy Phase 1 'open' docs)."""
-    raw_status = str(counter.get("status") or "").strip().lower()
-    if raw_status in ("idle", "busy", "closed"):
-        return raw_status
-    if counter.get("current_token_id"):
+def _is_counter_active(counter: dict[str, Any]) -> bool:
+    return not is_counter_paused(counter)
+
+
+def _counter_display_status(counter: dict[str, Any]) -> str:
+    if is_counter_paused(counter):
+        raw = str(counter.get("status") or "").strip().lower()
+        return "closed" if raw == "closed" or counter.get("active") is False and raw != "paused" else "paused"
+    if is_counter_busy(counter):
         return "busy"
     return "idle"
 
 
-def _is_counter_active(counter: dict[str, Any]) -> bool:
-    return counter.get("active", True) is not False and _normalize_counter_status(counter) != "closed"
+def _counter_admin_status(counter: dict[str, Any]) -> str:
+    return "paused" if is_counter_paused(counter) else "active"
 
 
 def _active_counter_count(counters: list[dict[str, Any]], service: str) -> int:
     count = sum(
-        1
-        for c in counters
-        if c.get("service") == service and _is_counter_active(c)
+        1 for c in counters if c.get("service") == service and _is_counter_active(c)
     )
     return max(1, count)
 
@@ -193,7 +266,7 @@ def build_token_response(
     include_wait_metrics: bool = False,
     fallback_seconds: float = DEFAULT_SERVICE_SECONDS,
 ) -> dict[str, Any]:
-    """Build the API contract Token object with live position and rolling-average wait."""
+    """Build the customer-facing Token object with live position and rolling-average wait."""
     status = token["status"]
     service = token["service"]
     number = int(token["number"])
@@ -232,7 +305,11 @@ def build_token_response(
             fallback_seconds=fallback_seconds,
         )
 
-    payload = {
+    presence = str(token.get("presence") or "unverified")
+    if presence not in ("verified", "unverified"):
+        presence = "unverified"
+
+    payload: dict[str, Any] = {
         "id": token["id"],
         "user_email": token["user_email"],
         "org_id": token["org_id"],
@@ -242,6 +319,7 @@ def build_token_response(
         "position": position,
         "eta_minutes": wait["estimated_wait_minutes"],
         "counter": token.get("counter"),
+        "presence": presence,
         "joined_at": to_iso_utc(token["joined_at"]),
     }
     if include_wait_metrics:
@@ -249,6 +327,31 @@ def build_token_response(
         payload["estimated_wait_minutes"] = wait["estimated_wait_minutes"]
         payload["avg_service_seconds"] = wait["avg_service_seconds"]
     return payload
+
+
+def build_staff_token_response(
+    token: dict[str, Any],
+    org_tokens: list[dict[str, Any]],
+    counters: list[dict[str, Any]],
+    service_stats: dict[str, Any] | None,
+    include_wait_metrics: bool = False,
+    fallback_seconds: float = DEFAULT_SERVICE_SECONDS,
+) -> dict[str, Any]:
+    """Build staff-facing Token object containing `customer_label` and never `user_email`."""
+    base = build_token_response(
+        token,
+        org_tokens,
+        counters,
+        service_stats,
+        include_wait_metrics=include_wait_metrics,
+        fallback_seconds=fallback_seconds,
+    )
+    enriched = {
+        **base,
+        "customer_label": token.get("customer_label")
+        or mask_email_for_label(str(token.get("user_email") or "")),
+    }
+    return sanitize_token_for_staff(enriched)
 
 
 def _broadcast_service_state(
@@ -268,6 +371,7 @@ def _broadcast_service_state(
     stats = repo.get_service_stats(org_id, service)
 
     token_responses: list[dict[str, Any]] = []
+    broadcast_tokens: list[dict[str, Any]] = []
     for tok in active_tokens:
         resp = build_token_response(
             tok,
@@ -277,6 +381,13 @@ def _broadcast_service_state(
             fallback_seconds=fallback_sec,
         )
         token_responses.append(resp)
+        broadcast_tokens.append(
+            {
+                **resp,
+                "customer_label": tok.get("customer_label")
+                or mask_email_for_label(str(tok.get("user_email") or "")),
+            }
+        )
 
         if (
             tok.get("status") == "waiting"
@@ -301,7 +412,7 @@ def _broadcast_service_state(
             "event": "queue_update",
             "org_id": org_id,
             "service": service,
-            "tokens": token_responses,
+            "tokens": broadcast_tokens,
         }
     )
     return token_responses
@@ -339,7 +450,6 @@ def expire_overdue_calls(
                 }
             )
 
-    # Self-heal any busy counter whose current_token_id is missing or no longer active.
     for counter in repo.list_busy_counters():
         repo.heal_orphaned_counter_atomic(counter["id"])
 
@@ -358,7 +468,6 @@ def _resolve_active_services(
     org_id: str,
     counters: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Combine persisted org services and active counter services without duplicates."""
     all_counters = counters if counters is not None else repo.list_counters_for_org(org_id)
     active_counters_list = [c for c in all_counters if _is_counter_active(c)]
 
@@ -372,7 +481,6 @@ def _resolve_active_services(
     ordered: list[dict[str, Any]] = []
     by_id: dict[str, dict[str, Any]] = {}
 
-    # Preserve active counter discovery order first (e.g., seeded cash/loan/kyc).
     for counter in active_counters_list:
         svc_id = str(counter.get("service") or "").strip().lower()
         if not svc_id or svc_id in by_id:
@@ -392,7 +500,6 @@ def _resolve_active_services(
         ordered.append(entry)
         by_id[svc_id] = entry
 
-    # Append any persisted active custom services that do not yet have counters.
     remaining_persisted = sorted(
         (
             doc
@@ -428,15 +535,20 @@ def _service_fallback_seconds(
     return int(DEFAULT_SERVICE_SECONDS)
 
 
+def _ensure_org_active(org: dict[str, Any] | None, org_id: str) -> dict[str, Any]:
+    if org is None:
+        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+    if str(org.get("status") or "active").strip().lower() == "suspended":
+        raise ApiError(403, "ORG_SUSPENDED", "This organization is suspended.")
+    return org
+
+
 def get_org_services(
     repo: QueueRepository,
     org_id: str,
     now: Callable[[], datetime] = utc_now,
 ) -> list[dict[str, Any]]:
-    """Return service summaries with waiting counts and new-joiner rolling-average ETA."""
-    org = repo.get_org(org_id)
-    if org is None:
-        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+    _ensure_org_active(repo.get_org(org_id), org_id)
 
     current_time = now()
     expire_overdue_calls(repo, lambda: current_time)
@@ -449,7 +561,6 @@ def get_org_services(
         service_name = svc_cfg["id"]
         active_tokens = repo.list_today_active_tokens(org_id, service_name, current_time)
         waiting = sum(1 for token in active_tokens if token.get("status") == "waiting")
-        # A new joiner sits behind all currently active tokens (waiting | called | serving).
         people_ahead = len(active_tokens)
         stats = repo.get_service_stats(org_id, service_name)
         recent = list((stats or {}).get("recent_durations") or [])
@@ -475,10 +586,7 @@ def list_org_service_catalog(
     org_id: str,
     now: Callable[[], datetime] = utc_now,
 ) -> list[dict[str, Any]]:
-    """Return full service metadata for all active services in `org_id`."""
-    org = repo.get_org(org_id)
-    if org is None:
-        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+    _ensure_org_active(repo.get_org(org_id), org_id)
 
     current_time = now()
     counters = repo.list_counters_for_org(org_id)
@@ -510,10 +618,7 @@ def create_org_service(
     avg_service_seconds: int | None = None,
     now: Callable[[], datetime] = utc_now,
 ) -> dict[str, Any]:
-    """Create a custom queue service for `org_id` and prevent duplicate names/codes."""
-    org = repo.get_org(org_id)
-    if org is None:
-        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+    _ensure_org_active(repo.get_org(org_id), org_id)
 
     clean_name = name.strip() if isinstance(name, str) else ""
     if not clean_name or not re.search(r"[a-zA-Z0-9]", clean_name):
@@ -591,19 +696,8 @@ def create_org_service(
     active_cnt = sum(
         1 for c in counters if _is_counter_active(c) and c.get("service") == service_id
     )
-    notify(
-        {
-            "event": "queue_update",
-            "org_id": org_id,
-            "service": service_id,
-            "tokens": [],
-        }
-    )
-    return {
-        **saved,
-        "active_counters": active_cnt,
-        "waiting": waiting,
-    }
+    notify({"event": "queue_update", "org_id": org_id, "service": service_id, "tokens": []})
+    return {**saved, "active_counters": active_cnt, "waiting": waiting}
 
 
 def delete_org_service(
@@ -612,10 +706,7 @@ def delete_org_service(
     service_id: str,
     now: Callable[[], datetime] = utc_now,
 ) -> dict[str, Any]:
-    """Soft-disable an active service unless active counters or active tokens still reference it."""
-    org = repo.get_org(org_id)
-    if org is None:
-        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+    _ensure_org_active(repo.get_org(org_id), org_id)
 
     raw_key = service_id.strip().lower()
     slug_key = _slugify(service_id) if service_id.strip() else ""
@@ -642,7 +733,7 @@ def delete_org_service(
         raise ApiError(
             409,
             "SERVICE_IN_USE",
-            f"Drop active counters for '{service_map[target_id]['name']}' before removing the service.",
+            f"Remove active counters for '{service_map[target_id]['name']}' before removing the service.",
         )
 
     active_tokens = repo.list_today_active_tokens(org_id, target_id, current_time)
@@ -667,39 +758,53 @@ def delete_org_service(
             "deactivated_at": to_iso_utc(current_time),
         },
     )
-    notify(
-        {
-            "event": "queue_update",
-            "org_id": org_id,
-            "service": target_id,
-            "tokens": [],
-        }
-    )
+    notify({"event": "queue_update", "org_id": org_id, "service": target_id, "tokens": []})
     return {"ok": True}
 
 
 def get_org_counters(
     repo: QueueRepository,
     org_id: str,
-    include_closed: bool = False,
+    include_paused: bool = True,
 ) -> list[dict[str, Any]]:
-    """Return active counters for an org in contract shape: [{id, service, status, label?}]."""
-    org = repo.get_org(org_id)
-    if org is None:
-        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+    _ensure_org_active(repo.get_org(org_id), org_id)
 
     counters = repo.list_counters_for_org(org_id)
-    filtered = counters if include_closed else [c for c in counters if _is_counter_active(c)]
+    filtered = counters if include_paused else [c for c in counters if _is_counter_active(c)]
     result: list[dict[str, Any]] = []
     for counter in sorted(filtered, key=lambda item: str(item.get("id", ""))):
-        item: dict[str, Any] = {
-            "id": str(counter.get("id") or ""),
-            "service": str(counter.get("service") or ""),
-            "status": _normalize_counter_status(counter),
-        }
-        if counter.get("label"):
-            item["label"] = str(counter["label"])
-        result.append(item)
+        name = str(counter.get("name") or counter.get("label") or counter.get("id") or "")
+        result.append(
+            {
+                "id": str(counter.get("id") or ""),
+                "service": str(counter.get("service") or ""),
+                "status": _counter_display_status(counter),
+                "admin_status": _counter_admin_status(counter),
+                "name": name,
+                "label": name,
+            }
+        )
+    return result
+
+
+def list_manager_counters(repo: QueueRepository, org_id: str) -> list[dict[str, Any]]:
+    _ensure_org_active(repo.get_org(org_id), org_id)
+    counters = repo.list_counters_for_org(org_id)
+    result: list[dict[str, Any]] = []
+    for counter in sorted(counters, key=lambda item: str(item.get("id", ""))):
+        result.append(
+            {
+                "id": str(counter.get("id") or ""),
+                "org_id": str(counter.get("org_id") or org_id),
+                "name": str(counter.get("name") or counter.get("label") or counter.get("id") or ""),
+                "service": str(counter.get("service") or ""),
+                "status": _counter_admin_status(counter),
+                "busy": is_counter_busy(counter),
+                "current_token_id": counter.get("current_token_id"),
+                "created_at": counter.get("created_at"),
+                "updated_at": counter.get("updated_at"),
+            }
+        )
     return result
 
 
@@ -714,12 +819,12 @@ def create_counter(
     service: str,
     counter_id: str | None = None,
     label: str | None = None,
+    status: str = "active",
+    actor_email: str | None = None,
+    actor_role: str = "manager",
     now: Callable[[], datetime] = utc_now,
 ) -> dict[str, Any]:
-    """Create a new active counter for `org_id` + `service` and broadcast queue state."""
-    org = repo.get_org(org_id)
-    if org is None:
-        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+    _ensure_org_active(repo.get_org(org_id), org_id)
 
     cleaned_service = _slugify(service) if service else ""
     if not cleaned_service or not service.strip():
@@ -727,6 +832,12 @@ def create_counter(
 
     cleaned_label = label.strip() if isinstance(label, str) and label.strip() else None
     existing = repo.list_counters_for_org(org_id)
+    if len(existing) >= MAX_COUNTERS_PER_ORG:
+        raise ApiError(
+            409,
+            "COUNTER_LIMIT_REACHED",
+            f"Organizations are capped at {MAX_COUNTERS_PER_ORG} counters.",
+        )
 
     if counter_id and counter_id.strip():
         resolved_id = _slugify(counter_id)
@@ -767,168 +878,122 @@ def create_counter(
                 ),
             },
         )
+
     created = repo.create_counter_atomic(
         org_id=org_id,
         counter_id=resolved_id,
         service=cleaned_service,
         label=cleaned_label,
         now=current_time,
+        status=status,
     )
+    if actor_email:
+        repo.append_audit_log(
+            {
+                "actor": actor_email,
+                "role": actor_role,
+                "org_id": org_id,
+                "action": "counter.create",
+                "target": str(created["id"]),
+                "at": current_time,
+            }
+        )
     _broadcast_service_state(repo, org_id, cleaned_service, current_time)
-    result: dict[str, Any] = {
+    return {
         "id": str(created["id"]),
+        "org_id": org_id,
+        "name": str(created.get("name") or created.get("label") or created["id"]),
+        "label": str(created.get("name") or created.get("label") or created["id"]),
         "service": str(created["service"]),
-        "status": _normalize_counter_status(created),
+        "status": _counter_admin_status(created),
+        "busy": is_counter_busy(created),
+        "current_token_id": created.get("current_token_id"),
+        "created_at": created.get("created_at"),
+        "updated_at": created.get("updated_at"),
     }
-    if created.get("label"):
-        result["label"] = str(created["label"])
-    return result
+
+
+def update_counter(
+    repo: QueueRepository,
+    org_id: str,
+    counter_id: str,
+    *,
+    name: str | None = None,
+    service: str | None = None,
+    status: str | None = None,
+    actor_email: str | None = None,
+    actor_role: str = "manager",
+    now: Callable[[], datetime] = utc_now,
+) -> dict[str, Any]:
+    _ensure_org_active(repo.get_org(org_id), org_id)
+
+    updates: dict[str, Any] = {}
+    if name is not None:
+        cleaned_name = name.strip()
+        if not cleaned_name:
+            raise ApiError(400, "INVALID_COUNTER", "Counter name cannot be blank.")
+        updates["name"] = cleaned_name
+    if service is not None:
+        cleaned_svc = _slugify(service)
+        if not service.strip():
+            raise ApiError(400, "INVALID_SERVICE", "Service must be non-empty.")
+        updates["service"] = cleaned_svc
+    if status is not None:
+        if status not in ("active", "paused"):
+            raise ApiError(400, "INVALID_STATUS", "Counter status must be active or paused.")
+        updates["status"] = status
+
+    current_time = now()
+    updated = repo.update_counter_atomic(org_id, counter_id, updates, current_time)
+    if actor_email:
+        repo.append_audit_log(
+            {
+                "actor": actor_email,
+                "role": actor_role,
+                "org_id": org_id,
+                "action": "counter.update",
+                "target": counter_id,
+                "at": current_time,
+            }
+        )
+    _broadcast_service_state(repo, org_id, str(updated["service"]), current_time)
+    return {
+        "id": str(updated["id"]),
+        "org_id": org_id,
+        "name": str(updated.get("name") or updated.get("label") or updated["id"]),
+        "service": str(updated["service"]),
+        "status": _counter_admin_status(updated),
+        "busy": is_counter_busy(updated),
+        "current_token_id": updated.get("current_token_id"),
+        "created_at": updated.get("created_at"),
+        "updated_at": updated.get("updated_at"),
+    }
 
 
 def drop_counter(
     repo: QueueRepository,
     org_id: str,
     counter_id: str,
+    actor_email: str | None = None,
+    actor_role: str = "manager",
     now: Callable[[], datetime] = utc_now,
 ) -> dict[str, Any]:
-    """Soft-drop (close/deactivate) an idle counter and recalculate live ETAs."""
-    org = repo.get_org(org_id)
-    if org is None:
-        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+    _ensure_org_active(repo.get_org(org_id), org_id)
 
     current_time = now()
-    dropped = repo.deactivate_counter_atomic(org_id, counter_id, current_time)
-    _broadcast_service_state(repo, org_id, str(dropped["service"]), current_time)
-    return {"ok": True}
-
-
-def _bootstrap_org_staff(
-    repo: QueueRepository,
-    org_id: str,
-    caller_email: str | None,
-    current_time: datetime,
-) -> list[dict[str, Any]]:
-    """Seed org staff once from env allowlist, caller, and staff users without reviving removed rows."""
-    existing = repo.list_org_staff(org_id, include_inactive=True)
-    recorded_emails = {
-        str(item.get("email") or "").strip().lower() for item in existing if item.get("email")
-    }
-    has_active_manager = any(
-        item.get("active", True) is not False and item.get("role") == "manager"
-        for item in existing
-    )
-
-    candidates: list[tuple[str, str]] = []
-    for env_email in sorted(get_env_staff_emails()):
-        candidates.append((env_email, "manager"))
-
-    if caller_email:
-        clean_caller = caller_email.strip().lower()
-        if clean_caller and clean_caller not in {c[0] for c in candidates}:
-            candidates.append((clean_caller, "manager" if not has_active_manager else "staff"))
-
-    for staff_user in repo.list_staff_users():
-        u_email = str(staff_user.get("email") or "").strip().lower()
-        if u_email and u_email not in {c[0] for c in candidates}:
-            candidates.append((u_email, "manager" if not has_active_manager else "staff"))
-
-    added_any = False
-    for email, role in candidates:
-        if email in recorded_emails:
-            continue
-        assigned_role = role if role == "manager" or not has_active_manager else "staff"
-        if assigned_role == "manager":
-            has_active_manager = True
-        repo.upsert_org_staff_member(
-            org_id,
+    deleted = repo.delete_counter_atomic(org_id, counter_id, current_time)
+    if actor_email:
+        repo.append_audit_log(
             {
-                "id": email,
-                "email": email,
+                "actor": actor_email,
+                "role": actor_role,
                 "org_id": org_id,
-                "role": assigned_role,
-                "active": True,
-                "added_at": to_iso_utc(current_time),
-            },
+                "action": "counter.delete",
+                "target": counter_id,
+                "at": current_time,
+            }
         )
-        recorded_emails.add(email)
-        added_any = True
-
-    if added_any:
-        existing = repo.list_org_staff(org_id, include_inactive=True)
-    return existing
-
-
-def _format_staff_member(doc: dict[str, Any], org_id: str) -> dict[str, Any]:
-    email = str(doc.get("email") or doc.get("id") or "").strip().lower()
-    role = "manager" if doc.get("role") == "manager" else "staff"
-    return {
-        "id": str(doc.get("id") or email).strip().lower(),
-        "email": email,
-        "org_id": str(doc.get("org_id") or org_id),
-        "role": role,
-        "active": doc.get("active", True) is not False,
-        "added_at": to_iso_utc(doc.get("added_at") or utc_now()) or "",
-    }
-
-
-def list_org_staff(
-    repo: QueueRepository,
-    org_id: str,
-    caller_email: str | None = None,
-    now: Callable[[], datetime] = utc_now,
-) -> list[dict[str, Any]]:
-    """List active staff and manager emails for `org_id`."""
-    org = repo.get_org(org_id)
-    if org is None:
-        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
-
-    current_time = now()
-    all_rows = _bootstrap_org_staff(repo, org_id, caller_email, current_time)
-    active_rows = [row for row in all_rows if row.get("active", True) is not False]
-    formatted = [_format_staff_member(row, org_id) for row in active_rows]
-    formatted.sort(key=lambda item: (0 if item["role"] == "manager" else 1, item["email"]))
-    return formatted
-
-
-def add_org_staff(
-    repo: QueueRepository,
-    org_id: str,
-    email: str,
-    role: str = "staff",
-    caller_email: str | None = None,
-    now: Callable[[], datetime] = utc_now,
-) -> dict[str, Any]:
-    """Add or reactivate a staff/manager email for `org_id`."""
-    org = repo.get_org(org_id)
-    if org is None:
-        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
-
-    cleaned_email = email.strip().lower()
-    if not cleaned_email or any(ch in cleaned_email for ch in ("\r", "\n", "\x00")):
-        raise ApiError(400, "INVALID_EMAIL", "Please provide a valid email address.")
-
-    clean_role = "manager" if role == "manager" else "staff"
-    current_time = now()
-    _bootstrap_org_staff(repo, org_id, caller_email, current_time)
-    created = repo.add_org_staff_atomic(org_id, cleaned_email, clean_role, current_time)
-    return _format_staff_member(created, org_id)
-
-
-def remove_org_staff(
-    repo: QueueRepository,
-    org_id: str,
-    email_or_id: str,
-    caller_email: str | None = None,
-    now: Callable[[], datetime] = utc_now,
-) -> dict[str, Any]:
-    """Deactivate a staff member unless they are the last remaining manager."""
-    org = repo.get_org(org_id)
-    if org is None:
-        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
-
-    current_time = now()
-    _bootstrap_org_staff(repo, org_id, caller_email, current_time)
-    repo.deactivate_org_staff_atomic(org_id, email_or_id, current_time)
+    _broadcast_service_state(repo, org_id, str(deleted["service"]), current_time)
     return {"ok": True}
 
 
@@ -937,10 +1002,7 @@ def get_org_check_in_info(
     org_id: str,
     now: Callable[[], datetime] = utc_now,
 ) -> dict[str, Any]:
-    """Return branch metadata + active services with counter list, waiting count, and ETA."""
-    org = repo.get_org(org_id)
-    if org is None:
-        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+    org = _ensure_org_active(get_cached_org(repo, org_id), org_id)
 
     current_time = now()
     expire_overdue_calls(repo, lambda: current_time)
@@ -952,13 +1014,14 @@ def get_org_check_in_info(
         svc = str(counter.get("service") or "")
         if not svc:
             continue
-        c_item: dict[str, Any] = {
-            "id": str(counter.get("id") or ""),
-            "status": _normalize_counter_status(counter),
-        }
-        if counter.get("label"):
-            c_item["label"] = str(counter["label"])
-        counters_by_service.setdefault(svc, []).append(c_item)
+        c_name = str(counter.get("name") or counter.get("label") or counter.get("id") or "")
+        counters_by_service.setdefault(svc, []).append(
+            {
+                "id": str(counter.get("id") or ""),
+                "label": c_name,
+                "status": _counter_display_status(counter),
+            }
+        )
 
     services: list[dict[str, Any]] = []
     for svc, svc_counters in counters_by_service.items():
@@ -987,16 +1050,47 @@ def get_org_check_in_info(
             }
         )
 
-    configured_radius = float(get_settings().qr_geofence_radius_meters)
     return {
         "org_id": str(org["id"]),
         "name": str(org["name"]),
-        "type": str(org["type"]),
+        "type": str(org.get("type") or "bank"),
+        "city": str(org.get("city") or ""),
         "lat": float(org["lat"]),
         "lng": float(org["lng"]),
-        "radius_m": _format_radius_m(configured_radius),
+        "radius_m": int(VERIFIED_RADIUS_METERS),
+        "qr_enabled": bool(org.get("qr_enabled", True)),
         "services": services,
     }
+
+
+def _verify_qr_and_org(
+    repo: QueueRepository,
+    qr_token: str,
+    current_time: datetime,
+    *,
+    expected_org_id: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    now_ts = int(current_time.timestamp())
+    qr_payload = verify_entrance_qr_token(qr_token, now_ts, org_id=expected_org_id)
+    org_id = str(qr_payload["org"])
+    org = get_cached_org(repo, org_id)
+    if org is None:
+        raise ApiError(403, "QR_INVALID", "Invalid entrance QR code.")
+    if str(org.get("status") or "active").strip().lower() == "suspended":
+        raise ApiError(403, "ORG_SUSPENDED", "This branch is currently suspended.")
+    if org.get("qr_enabled", True) is False:
+        raise ApiError(
+            403,
+            "QR_PAUSED",
+            "Entrance QR check-in is temporarily paused by the branch manager.",
+        )
+    if int(qr_payload["ver"]) != int(org.get("qr_version") or 1):
+        raise ApiError(
+            403,
+            "QR_INVALID",
+            "This QR code was regenerated by the branch manager. Please scan the live code.",
+        )
+    return qr_payload, org
 
 
 def lookup_branch_by_qr(
@@ -1004,65 +1098,146 @@ def lookup_branch_by_qr(
     qr_token: str,
     lat: float | None = None,
     lng: float | None = None,
-    accuracy: float | None = None,
-    user_email: str | None = None,
+    accuracy_m: float | None = None,
     now: Callable[[], datetime] = utc_now,
 ) -> dict[str, Any]:
-    """Verify a signed `QS1:` QR payload, branch-pinned geofence, and replay state."""
+    """Verify rotating entrance QR and GPS band (zero repo writes)."""
     current_time = now()
-    now_ts = int(current_time.timestamp())
-    qr_payload = verify_qr_token(org_id=None, qr_token=qr_token, now_ts=now_ts)
-
-    org_id = str(qr_payload["org_id"])
-    matched_org = repo.get_org(org_id)
-    if matched_org is None:
-        raise ApiError(403, "INVALID_QR", "Invalid entrance QR code.")
-
-    nonce = str(qr_payload.get("nonce") or "").strip()
-    if nonce and user_email:
-        clean_email = user_email.strip().lower()
-        kind = str(qr_payload.get("kind") or "entrance")
-        key = (
-            _safe_nonce_doc_id(f"checkin:{nonce}")
-            if kind == "checkin"
-            else _safe_nonce_doc_id(f"entrance:{nonce}:{clean_email}")
-        )
-        if repo.is_qr_nonce_consumed(key, current_time):
-            raise ApiError(
-                403,
-                "INVALID_QR",
-                "This entrance QR code was already used. Please scan the live entrance display.",
-            )
-
-    branch_lat, branch_lng, branch_radius = _resolve_qr_geofence(matched_org, qr_payload)
-
-    _validate_accuracy(accuracy)
-    if lat is not None and lng is not None:
-        _validate_coordinates(lat, lng)
-        distance_m = _haversine_meters(lat, lng, branch_lat, branch_lng)
-        if distance_m > branch_radius:
-            display_radius = _format_radius_m(branch_radius)
-            raise ApiError(
-                403,
-                "OUT_OF_RANGE",
-                f"You must be within {display_radius}m of the branch (currently {distance_m:.0f}m away).",
-            )
-
-    info = get_org_check_in_info(repo, org_id, now=lambda: current_time)
-    info["lat"] = branch_lat
-    info["lng"] = branch_lng
-    info["radius_m"] = _format_radius_m(branch_radius)
-    info["verified_qr_token"] = create_qr_token(
-        org_id=org_id,
-        expires_at_ts=now_ts + 300,
-        issued_at_ts=now_ts,
-        lat=branch_lat,
-        lng=branch_lng,
-        radius_m=branch_radius,
-        parent_nonce=nonce or None,
-        kind="checkin",
+    _, org = _verify_qr_and_org(repo, qr_token, current_time)
+    presence = _evaluate_presence_band(
+        lat, lng, accuracy_m, float(org["lat"]), float(org["lng"])
     )
+    info = get_org_check_in_info(repo, str(org["id"]), now=lambda: current_time)
+    info["presence"] = presence
     return info
+
+
+def get_manager_qr(
+    repo: QueueRepository,
+    org_id: str,
+    now: Callable[[], datetime] = utc_now,
+) -> dict[str, Any]:
+    """Generate stateless rotating QR for manager screen (0 writes, <= 1 cached read)."""
+    org = _ensure_org_active(get_cached_org(repo, org_id), org_id)
+    current_time = now()
+    qr_version = int(org.get("qr_version") or 1)
+    enabled = bool(org.get("qr_enabled", True))
+    qr_token = create_entrance_qr_token(
+        org_id=org_id,
+        qr_version=qr_version,
+        src="manager",
+        iat_ts=int(current_time.timestamp()),
+    )
+    return {
+        "qr_token": qr_token,
+        "expires_in": QR_ROTATION_SECONDS,
+        "rotates_every": QR_ROTATION_SECONDS,
+        "enabled": enabled,
+    }
+
+
+def get_counter_qr(
+    repo: QueueRepository,
+    counter_id: str,
+    caller_org_id: str,
+    caller_email: str,
+    now: Callable[[], datetime] = utc_now,
+) -> dict[str, Any]:
+    """Generate read-only counter QR (0 writes, org-scoped, rate-limited 1 req / 5s per user)."""
+    counter = repo.get_counter(counter_id)
+    if counter is None or str(counter.get("org_id") or "") != str(caller_org_id):
+        raise ApiError(404, "NOT_FOUND", "Resource not found.")
+
+    org = _ensure_org_active(get_cached_org(repo, caller_org_id), caller_org_id)
+    _rate_limiter.check_counter_qr_rate_limit(caller_email, counter_id)
+
+    current_time = now()
+    qr_version = int(org.get("qr_version") or 1)
+    enabled = bool(org.get("qr_enabled", True))
+    qr_token = create_entrance_qr_token(
+        org_id=caller_org_id,
+        qr_version=qr_version,
+        src=f"counter:{counter_id}",
+        iat_ts=int(current_time.timestamp()),
+    )
+    return {
+        "qr_token": qr_token,
+        "expires_in": QR_ROTATION_SECONDS,
+        "rotates_every": QR_ROTATION_SECONDS,
+        "enabled": enabled,
+    }
+
+
+def pause_org_qr(
+    repo: QueueRepository,
+    org_id: str,
+    actor_email: str,
+    actor_role: str,
+    now: Callable[[], datetime] = utc_now,
+) -> dict[str, Any]:
+    _ensure_org_active(repo.get_org(org_id), org_id)
+    current_time = now()
+    repo.patch_org(org_id, {"qr_enabled": False, "updated_at": to_iso_utc(current_time)})
+    invalidate_principal_cache(org_id=org_id)
+    repo.append_audit_log(
+        {
+            "actor": actor_email,
+            "role": actor_role,
+            "org_id": org_id,
+            "action": "qr.pause",
+            "target": org_id,
+            "at": current_time,
+        }
+    )
+    return {"ok": True}
+
+
+def resume_org_qr(
+    repo: QueueRepository,
+    org_id: str,
+    actor_email: str,
+    actor_role: str,
+    now: Callable[[], datetime] = utc_now,
+) -> dict[str, Any]:
+    _ensure_org_active(repo.get_org(org_id), org_id)
+    current_time = now()
+    repo.patch_org(org_id, {"qr_enabled": True, "updated_at": to_iso_utc(current_time)})
+    invalidate_principal_cache(org_id=org_id)
+    repo.append_audit_log(
+        {
+            "actor": actor_email,
+            "role": actor_role,
+            "org_id": org_id,
+            "action": "qr.resume",
+            "target": org_id,
+            "at": current_time,
+        }
+    )
+    return {"ok": True}
+
+
+def regenerate_org_qr(
+    repo: QueueRepository,
+    org_id: str,
+    actor_email: str,
+    actor_role: str,
+    now: Callable[[], datetime] = utc_now,
+) -> dict[str, Any]:
+    _ensure_org_active(repo.get_org(org_id), org_id)
+    current_time = now()
+    updated = repo.increment_org_qr_version(org_id, current_time)
+    invalidate_principal_cache(org_id=org_id)
+    repo.append_audit_log(
+        {
+            "actor": actor_email,
+            "role": actor_role,
+            "org_id": org_id,
+            "action": "qr.regenerate",
+            "target": f"{org_id}:v{updated.get('qr_version')}",
+            "at": current_time,
+        }
+    )
+    return get_manager_qr(repo, org_id, now=lambda: current_time)
 
 
 def get_org_queue(
@@ -1071,10 +1246,8 @@ def get_org_queue(
     service: str | None = None,
     now: Callable[[], datetime] = utc_now,
 ) -> list[dict[str, Any]]:
-    """Return today's active queue tokens for an org (optionally filtered by service)."""
-    org = repo.get_org(org_id)
-    if org is None:
-        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+    """Return today's active queue tokens formatted for staff (customer_label, never user_email)."""
+    _ensure_org_active(repo.get_org(org_id), org_id)
 
     current_time = now()
     expire_overdue_calls(repo, lambda: current_time)
@@ -1097,7 +1270,7 @@ def get_org_queue(
         fallback_sec = _service_fallback_seconds(service_map, svc)
         for tok in active_tokens:
             result.append(
-                build_token_response(
+                build_staff_token_response(
                     tok,
                     active_tokens,
                     counters,
@@ -1109,63 +1282,19 @@ def get_org_queue(
     return result
 
 
-def get_org_qr(
-    repo: QueueRepository,
-    org_id: str,
-    now: Callable[[], datetime] = utc_now,
-) -> dict[str, Any]:
-    """Generate a rotating signed `QS1:` QR check-in payload pinned to the branch coordinates."""
-    org = repo.get_org(org_id)
-    if org is None:
-        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
-
-    settings = get_settings()
-    ttl_seconds = int(settings.qr_ttl_seconds)
-    branch_radius = float(settings.qr_geofence_radius_meters)
-
-    current_time = now()
-    now_ts = int(current_time.timestamp())
-    expires_at_ts = now_ts + ttl_seconds
-    qr_token = create_qr_token(
-        org_id=org_id,
-        expires_at_ts=expires_at_ts,
-        issued_at_ts=now_ts,
-        lat=float(org["lat"]),
-        lng=float(org["lng"]),
-        radius_m=branch_radius,
-        kind="entrance",
-    )
-    return {
-        "qr_token": qr_token,
-        "expires_in": ttl_seconds,
-    }
-
-
-def _is_today_token(token: dict[str, Any], current_time: datetime) -> bool:
-    today_str = current_time.astimezone(timezone.utc).strftime("%Y%m%d")
-    iso_prefix = current_time.astimezone(timezone.utc).strftime("%Y-%m-%d")
-    doc_date = token.get("date")
-    if doc_date is not None:
-        return doc_date == today_str
-    return str(token.get("joined_at") or "").startswith(iso_prefix)
-
-
 def get_org_stats(
     repo: QueueRepository,
     org_id: str,
     now: Callable[[], datetime] = utc_now,
 ) -> dict[str, Any]:
-    """Compute live org metrics and per-counter breakdown for the staff dashboard."""
-    org = repo.get_org(org_id)
-    if org is None:
-        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+    """Compute live org metrics reading ONLY today's tokens via equality query (no full history)."""
+    _ensure_org_active(repo.get_org(org_id), org_id)
 
     current_time = now()
     expire_overdue_calls(repo, lambda: current_time)
 
     counters = repo.list_counters_for_org(org_id)
-    tokens = repo.list_tokens_for_org(org_id)
-    today_tokens = [tok for tok in tokens if _is_today_token(tok, current_time)]
+    today_tokens = repo.list_today_tokens_for_org(org_id, current_time)
     done_today = [tok for tok in today_tokens if tok.get("status") == "done"]
 
     wait_seconds: list[float] = []
@@ -1227,9 +1356,7 @@ def get_org_stats(
     for svc in service_names:
         svc_stats = repo.get_service_stats(org_id, svc)
         recent = list((svc_stats or {}).get("recent_durations") or [])
-        active_cnt = sum(
-            1 for c in active_counters_list if c.get("service") == svc
-        )
+        active_cnt = sum(1 for c in active_counters_list if c.get("service") == svc)
         waiting_cnt = waiting_by_service.get(svc, 0)
         wait_info = estimate_wait(
             ahead_count=waiting_cnt,
@@ -1250,7 +1377,7 @@ def get_org_stats(
         )
 
     per_counter: list[dict[str, Any]] = []
-    for counter in sorted(active_counters_list, key=lambda item: str(item.get("id", ""))):
+    for counter in sorted(counters, key=lambda item: str(item.get("id", ""))):
         counter_id = str(counter.get("id") or "")
         service = str(counter.get("service") or "")
         counter_done = [
@@ -1264,24 +1391,27 @@ def get_org_stats(
                 durations.append(max(0.0, (completed_at - called_at).total_seconds()))
 
         svc_wait = service_metrics.get(service, estimate_wait(0, None, 1))
-        if durations:
-            avg_service_seconds = int(round(sum(durations) / len(durations)))
-        else:
-            avg_service_seconds = svc_wait["avg_service_seconds"]
-
-        row: dict[str, Any] = {
-            "counter_id": counter_id,
-            "service": service,
-            "status": _normalize_counter_status(counter),
-            "waiting": waiting_by_service.get(service, 0),
-            "served_today": len(counter_done),
-            "avg_service_seconds": avg_service_seconds,
-            "estimated_wait_seconds": svc_wait["estimated_wait_seconds"],
-            "estimated_wait_minutes": svc_wait["estimated_wait_minutes"],
-        }
-        if counter.get("label"):
-            row["label"] = str(counter["label"])
-        per_counter.append(row)
+        avg_service_seconds = (
+            int(round(sum(durations) / len(durations)))
+            if durations
+            else svc_wait["avg_service_seconds"]
+        )
+        name = str(counter.get("name") or counter.get("label") or counter_id)
+        per_counter.append(
+            {
+                "counter_id": counter_id,
+                "name": name,
+                "label": name,
+                "service": service,
+                "status": _counter_display_status(counter),
+                "admin_status": _counter_admin_status(counter),
+                "waiting": waiting_by_service.get(service, 0),
+                "served_today": len(counter_done),
+                "avg_service_seconds": avg_service_seconds,
+                "estimated_wait_seconds": svc_wait["estimated_wait_seconds"],
+                "estimated_wait_minutes": svc_wait["estimated_wait_minutes"],
+            }
+        )
 
     total_waiting = sum(item["waiting"] for item in per_service)
     if total_waiting > 0:
@@ -1309,6 +1439,8 @@ def get_org_stats(
     return {
         "served_today": len(done_today),
         "avg_wait_minutes": avg_wait_minutes,
+        "currently_waiting": total_waiting,
+        "active_counters": len(active_counters_list),
         "estimated_wait_seconds": org_est_wait_seconds,
         "estimated_wait_minutes": org_est_wait_minutes,
         "avg_service_seconds": org_avg_service_seconds,
@@ -1322,16 +1454,27 @@ def join_queue(
     user_email: str,
     org_id: str,
     service: str,
-    lat: float,
-    lng: float,
     qr_token: str,
-    accuracy: float | None = None,
+    lat: float | None = None,
+    lng: float | None = None,
+    accuracy_m: float | None = None,
     now: Callable[[], datetime] = utc_now,
 ) -> dict[str, Any]:
-    """Validate `QS1:` QR, replay nonce, GPS accuracy, and branch-pinned geofence, then join."""
-    org = repo.get_org(org_id)
-    if org is None:
-        raise ApiError(404, "ORG_NOT_FOUND", f"Organization '{org_id}' not found.")
+    """Enforce rate limit, rotating QR, GPS presence band, then create queue token."""
+    _rate_limiter.check_and_record_join_attempt(user_email)
+
+    current_time = now()
+    try:
+        qr_payload, org = _verify_qr_and_org(
+            repo, qr_token, current_time, expected_org_id=org_id
+        )
+        presence = _evaluate_presence_band(
+            lat, lng, accuracy_m, float(org["lat"]), float(org["lng"])
+        )
+    except ApiError as exc:
+        if exc.code in _QR_OR_RANGE_FAILURE_CODES:
+            _rate_limiter.record_join_failure(user_email)
+        raise
 
     counters = repo.list_counters_for_org(org_id)
     offered_services = {
@@ -1344,25 +1487,6 @@ def join_queue(
             f"Service '{service}' is not offered by '{org_id}'.",
         )
 
-    _validate_coordinates(lat, lng)
-    _validate_accuracy(accuracy)
-    current_time = now()
-    qr_payload = verify_qr_token(
-        org_id=org_id,
-        qr_token=qr_token,
-        now_ts=int(current_time.timestamp()),
-    )
-
-    branch_lat, branch_lng, branch_radius = _resolve_qr_geofence(org, qr_payload)
-    distance_m = _haversine_meters(lat, lng, branch_lat, branch_lng)
-    if distance_m > branch_radius:
-        display_radius = _format_radius_m(branch_radius)
-        raise ApiError(
-            403,
-            "OUT_OF_RANGE",
-            f"You must be within {display_radius}m of the branch (currently {distance_m:.0f}m away).",
-        )
-
     if repo.get_active_token_doc_for_user(user_email) is not None:
         raise ApiError(
             409,
@@ -1370,13 +1494,18 @@ def join_queue(
             "User already has an active queue token.",
         )
 
-    _consume_qr_nonces(repo, qr_payload, user_email, current_time)
+    user_doc = repo.get_user(user_email)
+    raw_display = str((user_doc or {}).get("display_name") or "").strip()
+    customer_label = raw_display if raw_display else mask_email_for_label(user_email)
 
     token_doc = repo.create_token_atomic(
         user_email=user_email,
         org_id=org_id,
         service=service,
         now=current_time,
+        presence=presence,
+        qr_src=str(qr_payload["src"]),
+        customer_label=customer_label,
     )
     token_responses = _broadcast_service_state(repo, org_id, service, current_time)
     for resp in token_responses:
@@ -1398,7 +1527,6 @@ def get_user_token(
     user_email: str,
     now: Callable[[], datetime] = utc_now,
 ) -> dict[str, Any] | None:
-    """Return the user's active Token with live position and real ETA, or None."""
     current_time = now()
     expire_overdue_calls(repo, lambda: current_time)
     token_doc = repo.get_active_token_doc_for_user(user_email)
@@ -1425,28 +1553,42 @@ def leave_queue(
     user_email: str,
     now: Callable[[], datetime] = utc_now,
 ) -> None:
-    """Remove the user's active token, free any counter it occupied, and broadcast."""
     removed = repo.delete_active_token_for_user(user_email)
     if removed is None:
         raise ApiError(404, "NO_ACTIVE_TOKEN", "No active queue token found.")
     _broadcast_service_state(repo, removed["org_id"], removed["service"], now())
 
 
-def call_next(
-    repo: QueueRepository,
-    counter_id: str,
-    now: Callable[[], datetime] = utc_now,
+def _get_counter_in_org(
+    repo: QueueRepository, counter_id: str, caller_org_id: str
 ) -> dict[str, Any]:
-    """Call the lowest-number waiting token for the counter's org + service."""
-    current_time = now()
-    expire_overdue_calls(repo, lambda: current_time)
-
     counter = repo.get_counter(counter_id)
     if counter is None:
         raise ApiError(404, "COUNTER_NOT_FOUND", f"Counter '{counter_id}' not found.")
-    if counter.get("status") == "closed":
-        raise ApiError(409, "COUNTER_CLOSED", f"Counter '{counter_id}' is closed.")
-    if counter.get("status") == "busy" or counter.get("current_token_id") is not None:
+    if str(counter.get("org_id") or "") != str(caller_org_id):
+        raise ApiError(404, "NOT_FOUND", "Resource not found.")
+    return counter
+
+
+def call_next(
+    repo: QueueRepository,
+    counter_id: str,
+    caller_org_id: str | None = None,
+    now: Callable[[], datetime] = utc_now,
+) -> dict[str, Any]:
+    current_time = now()
+    expire_overdue_calls(repo, lambda: current_time)
+
+    counter = (
+        _get_counter_in_org(repo, counter_id, caller_org_id)
+        if caller_org_id is not None
+        else repo.get_counter(counter_id)
+    )
+    if counter is None:
+        raise ApiError(404, "COUNTER_NOT_FOUND", f"Counter '{counter_id}' not found.")
+    if is_counter_paused(counter):
+        raise ApiError(409, "COUNTER_PAUSED", f"Counter '{counter_id}' is paused.")
+    if is_counter_busy(counter):
         raise ApiError(409, "COUNTER_BUSY", f"Counter '{counter_id}' is busy.")
 
     org_id = counter["org_id"]
@@ -1456,11 +1598,7 @@ def call_next(
         active_tokens = repo.list_today_active_tokens(org_id, service, current_time)
         waiting = [t for t in active_tokens if t.get("status") == "waiting"]
         if not waiting:
-            raise ApiError(
-                404,
-                "QUEUE_EMPTY",
-                f"No waiting tokens for service '{service}'.",
-            )
+            raise ApiError(404, "QUEUE_EMPTY", f"No waiting tokens for service '{service}'.")
         waiting.sort(key=lambda t: int(t.get("number", 0)))
         candidate = waiting[0]
         doc_id = candidate.get("_doc_id")
@@ -1480,7 +1618,7 @@ def call_next(
                 }
             )
             _broadcast_service_state(repo, org_id, service, current_time)
-            return build_token_response(updated_token, active_tokens, [counter], None)
+            return build_staff_token_response(updated_token, active_tokens, [counter], None)
 
     raise ApiError(
         409,
@@ -1489,12 +1627,47 @@ def call_next(
     )
 
 
+def recall_counter(
+    repo: QueueRepository,
+    counter_id: str,
+    caller_org_id: str,
+    now: Callable[[], datetime] = utc_now,
+) -> dict[str, Any]:
+    """Re-emit the called notification without resetting the 120s grace timer."""
+    counter = _get_counter_in_org(repo, counter_id, caller_org_id)
+    token_doc_id = counter.get("current_token_id")
+    if not token_doc_id:
+        raise ApiError(409, "NO_TOKEN_AT_COUNTER", f"No token at counter '{counter_id}'.")
+
+    today_tokens = repo.list_today_tokens_for_org(caller_org_id, now())
+    active = next(
+        (t for t in today_tokens if t.get("id") == token_doc_id or t.get("_doc_id") == token_doc_id),
+        None,
+    )
+    if active is None or active.get("status") not in ("called", "serving"):
+        raise ApiError(409, "NO_TOKEN_AT_COUNTER", f"No called token at counter '{counter_id}'.")
+
+    notify(
+        {
+            "event": "called",
+            "token_id": active["id"],
+            "counter": counter_id,
+            "org_id": caller_org_id,
+            "service": active["service"],
+            "user_email": active["user_email"],
+        }
+    )
+    return {"ok": True}
+
+
 def skip_counter(
     repo: QueueRepository,
     counter_id: str,
+    caller_org_id: str | None = None,
     now: Callable[[], datetime] = utc_now,
 ) -> None:
-    """Skip the currently called token at a counter and return the counter to idle."""
+    if caller_org_id is not None:
+        _get_counter_in_org(repo, counter_id, caller_org_id)
     current_time = now()
     updated_token = repo.skip_token_atomic(counter_id, current_time)
     notify(
@@ -1514,9 +1687,11 @@ def skip_counter(
 def complete_counter(
     repo: QueueRepository,
     counter_id: str,
+    caller_org_id: str | None = None,
     now: Callable[[], datetime] = utc_now,
 ) -> None:
-    """Complete the active token at a counter, record service duration, and return counter to idle."""
+    if caller_org_id is not None:
+        _get_counter_in_org(repo, counter_id, caller_org_id)
     current_time = now()
     updated_token = repo.complete_token_atomic(counter_id, current_time, ETA_WINDOW)
     _broadcast_service_state(
@@ -1524,13 +1699,46 @@ def complete_counter(
     )
 
 
+def update_customer_profile(
+    repo: QueueRepository,
+    user_email: str,
+    display_name: str,
+    consent: bool = True,
+    consent_version: str | None = None,
+    now: Callable[[], datetime] = utc_now,
+) -> dict[str, Any]:
+    if not consent:
+        raise ApiError(400, "CONSENT_REQUIRED", "Consent is required to save profile.")
+    stripped = re.sub(r"[\x00-\x1f\x7f]+", " ", display_name).strip()
+    cleaned = re.sub(r"\s+", " ", stripped)
+    if len(cleaned) < 2 or len(cleaned) > 60:
+        raise ApiError(
+            400,
+            "INVALID_DISPLAY_NAME",
+            "Display name must be between 2 and 60 characters.",
+        )
+    current_time = now()
+    consent_at = to_iso_utc(current_time) or ""
+    version = (consent_version or CONSENT_VERSION).strip() or CONSENT_VERSION
+    updated = repo.update_user_profile(user_email, cleaned, consent_at, version)
+    invalidate_principal_cache(email=user_email)
+    return {
+        "email": updated["email"],
+        "display_name": updated.get("display_name"),
+        "consent_at": updated.get("consent_at"),
+        "consent_version": updated.get("consent_version"),
+    }
+
+
 def ensure_demo_sandbox(
     repo: QueueRepository,
     org_id: str | None = None,
     now: Callable[[], datetime] = utc_now,
 ) -> dict[str, Any]:
-    """Idempotently ensure the isolated evaluator demo branch, services, counters, and sample token exist."""
-    target_org_id = (org_id or get_settings().demo_staff_org_id or "demo-branch").strip() or "demo-branch"
+    """Idempotently ensure the isolated evaluator demo branch exists."""
+    target_org_id = (
+        org_id or get_settings().demo_staff_org_id or "demo-branch"
+    ).strip() or "demo-branch"
     current_time = now()
     now_iso = to_iso_utc(current_time)
 
@@ -1541,9 +1749,13 @@ def ensure_demo_sandbox(
                 "id": target_org_id,
                 "name": "Demo Sandbox Branch",
                 "type": "demo",
+                "city": "Mumbai",
                 "lat": 19.0760,
                 "lng": 72.8777,
-                "radius_m": int(get_settings().qr_geofence_radius_meters),
+                "radius_m": int(VERIFIED_RADIUS_METERS),
+                "status": "active",
+                "qr_enabled": True,
+                "qr_version": 1,
             }
         )
 
@@ -1578,30 +1790,37 @@ def ensure_demo_sandbox(
                 "id": f"counter-{demo_slug}-consult-1",
                 "org_id": target_org_id,
                 "service": "general-consultation",
+                "name": "Desk 1",
                 "label": "Desk 1",
-                "status": "idle",
+                "status": "active",
                 "active": True,
+                "busy": False,
                 "current_token_id": None,
             },
             {
                 "id": f"counter-{demo_slug}-pickup-1",
                 "org_id": target_org_id,
                 "service": "document-pickup",
+                "name": "Desk 2",
                 "label": "Desk 2",
-                "status": "idle",
+                "status": "active",
                 "active": True,
+                "busy": False,
                 "current_token_id": None,
             },
         ):
             repo.upsert_counter(counter)
 
-    existing_tokens = repo.list_tokens_for_org(target_org_id)
+    existing_tokens = repo.list_today_tokens_for_org(target_org_id, current_time)
     if not existing_tokens:
         repo.create_token_atomic(
             user_email="evaluator-visitor@demo.queuesmart",
             org_id=target_org_id,
             service="general-consultation",
             now=current_time,
+            presence="verified",
+            qr_src="manager",
+            customer_label="Demo Visitor",
         )
 
     return org

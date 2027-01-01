@@ -1,8 +1,6 @@
 from fastapi import APIRouter
 
 from app.config import get_settings
-from app.errors import ApiError
-from app.firebase import get_firestore_client
 from app.schemas import PublicConfigResponse
 from app.services.staff_auth import get_demo_org_id
 
@@ -11,20 +9,8 @@ router = APIRouter()
 
 @router.get("/api/health")
 def health_check() -> dict[str, bool]:
-    try:
-        health_document = (
-            get_firestore_client().collection("_health").document("api")
-        )
-        health_document.get()
-        health_document.set({"ok": True})
-    except Exception as exc:
-        raise ApiError(
-            status_code=503,
-            code="DB_UNAVAILABLE",
-            message="Firestore is unavailable.",
-        ) from exc
-
-    return {"ok": True, "db": True}
+    # Free-tier Spark quota rule: health check stays completely free of Firestore I/O.
+    return {"ok": True}
 
 
 @router.get("/api/config/public", response_model=PublicConfigResponse)

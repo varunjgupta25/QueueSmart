@@ -11,6 +11,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from app.config import get_settings
 from app.deps import get_repo
+from app.engine import queue_engine
 from app.engine.queue_engine import (
     call_next,
     complete_counter,
@@ -51,12 +52,8 @@ def _auth(email: str, role: str = "user") -> dict[str, str]:
     return {"Authorization": f"Bearer {create_access_token(email, role)}"}
 
 
-def _join(client: TestClient, email: str, service: str = "cash") -> dict:
-    qr_res = client.get(
-        f"/api/orgs/{SEED_ORG['id']}/qr",
-        headers=_auth("qr-helper@test.com", "staff"),
-    )
-    assert qr_res.status_code == 200
+def _join(client: TestClient, repo: FakeRepository, email: str, service: str = "cash") -> dict:
+    qr_token = queue_engine.get_manager_qr(repo, SEED_ORG["id"])["qr_token"]
     res = client.post(
         "/api/queue/join",
         headers=_auth(email),
@@ -65,7 +62,7 @@ def _join(client: TestClient, email: str, service: str = "cash") -> dict:
             "service": service,
             "lat": SEED_ORG["lat"],
             "lng": SEED_ORG["lng"],
-            "qr_token": qr_res.json()["qr_token"],
+            "qr_token": qr_token,
         },
     )
     assert res.status_code == 200
@@ -76,11 +73,11 @@ def test_h1_leave_while_called_frees_counter_and_allows_next_call():
     repo = FakeRepository()
     seed_database(repo)
     app.dependency_overrides[get_repo] = lambda: repo
-    staff_headers = _auth("staff@test.com", "staff")
+    staff_headers = _auth("staff@queuesmart.test", "manager")
 
     with TestClient(app) as client:
-        _join(client, "u1@test.com", "cash")
-        t2 = _join(client, "u2@test.com", "cash")
+        _join(client, repo, "u1@test.com", "cash")
+        t2 = _join(client, repo, "u2@test.com", "cash")
 
         called1 = client.post(
             "/api/counter/counter-mumbai-cash-1/call-next", headers=staff_headers
@@ -90,7 +87,7 @@ def test_h1_leave_while_called_frees_counter_and_allows_next_call():
         # u1 leaves while called -> counter must become idle immediately
         leave = client.post("/api/queue/leave", headers=_auth("u1@test.com"))
         assert leave.status_code == 200
-        assert repo.counters["counter-mumbai-cash-1"]["status"] == "idle"
+        assert repo.counters["counter-mumbai-cash-1"]["busy"] is False
         assert repo.counters["counter-mumbai-cash-1"]["current_token_id"] is None
 
         # Next user can be called without COUNTER_BUSY
@@ -131,9 +128,9 @@ def test_h1_sweeper_heals_preexisting_orphaned_counters():
 
     expire_overdue_calls(repo, now=clock)
 
-    assert repo.counters["counter-mumbai-cash-1"]["status"] == "idle"
+    assert repo.counters["counter-mumbai-cash-1"]["busy"] is False
     assert repo.counters["counter-mumbai-cash-1"]["current_token_id"] is None
-    assert repo.counters["counter-mumbai-loan-1"]["status"] == "idle"
+    assert repo.counters["counter-mumbai-loan-1"]["busy"] is False
     assert repo.counters["counter-mumbai-loan-1"]["current_token_id"] is None
 
 
@@ -143,8 +140,8 @@ def test_h2_token_ids_are_unique_across_services():
     app.dependency_overrides[get_repo] = lambda: repo
 
     with TestClient(app) as client:
-        cash_tok = _join(client, "u1@test.com", "cash")
-        loan_tok = _join(client, "u2@test.com", "loan")
+        cash_tok = _join(client, repo, "u1@test.com", "cash")
+        loan_tok = _join(client, repo, "u2@test.com", "loan")
         assert cash_tok["number"] == 1
         assert loan_tok["number"] == 1
         assert cash_tok["id"] != loan_tok["id"]
@@ -153,7 +150,17 @@ def test_h2_token_ids_are_unique_across_services():
 def test_ws_auth_rejects_invalid_tokens_with_4401_and_accepts_valid():
     repo = FakeRepository()
     seed_database(repo)
-    repo.upsert_user({"email": "dbstaff@test.com", "role": "staff", "strikes": 0})
+    repo.upsert_staff_allowlist_entry(
+        {
+            "email": "dbstaff@test.com",
+            "role": "staff",
+            "org_id": SEED_ORG["id"],
+            "status": "active",
+            "created_by": "seed",
+            "created_at": "2026-12-21T00:00:00Z",
+            "updated_at": "2026-12-21T00:00:00Z",
+        }
+    )
     app.dependency_overrides[get_repo] = lambda: repo
 
     expired_token = jwt.encode(
@@ -190,7 +197,7 @@ def test_ws_auth_rejects_invalid_tokens_with_4401_and_accepts_valid():
             assert exc_info.value.code == 4401
 
         user_jwt = create_access_token("u1@test.com", "user")
-        # JWT says user, DB says staff -> DB role wins
+        # JWT says user, DB allowlist says staff -> DB role wins
         staff_jwt = create_access_token("dbstaff@test.com", "user")
 
         with client.websocket_connect(f"/ws/{SEED_ORG['id']}?token={user_jwt}") as ws_u:
@@ -205,10 +212,10 @@ def test_ws_targeting_and_lifecycle_events():
     seed_database(repo)
     app.dependency_overrides[get_repo] = lambda: repo
 
-    staff_jwt = create_access_token("staff@queuesmart.test", "staff")
+    staff_jwt = create_access_token("staff@queuesmart.test", "manager", org_id=SEED_ORG["id"])
     u1_jwt = create_access_token("u1@test.com", "user")
     u2_jwt = create_access_token("u2@test.com", "user")
-    staff_headers = _auth("staff@queuesmart.test", "staff")
+    staff_headers = _auth("staff@queuesmart.test", "manager")
 
     with TestClient(app) as client:
         with (
@@ -220,8 +227,8 @@ def test_ws_targeting_and_lifecycle_events():
             assert ws_u1.receive_json()["event"] == "hello"
             assert ws_u2.receive_json()["event"] == "hello"
 
-            # Join u1: u1 gets your_turn_soon + queue_update([u1]), u2 gets queue_update([]), staff gets queue_update([u1])
-            t1 = _join(client, "u1@test.com", "cash")
+            # Join u1: u1 gets your_turn_soon + queue_update([u1]), u2 gets queue_update([]), staff gets queue_update([customer_label])
+            t1 = _join(client, repo, "u1@test.com", "cash")
             assert ws_u1.receive_json() == {
                 "event": "your_turn_soon",
                 "token_id": t1["id"],
@@ -240,10 +247,11 @@ def test_ws_targeting_and_lifecycle_events():
             staff_q1 = ws_staff.receive_json()
             assert staff_q1["event"] == "queue_update"
             assert len(staff_q1["tokens"]) == 1
-            assert staff_q1["tokens"][0]["user_email"] == "u1@test.com"
+            assert staff_q1["tokens"][0]["customer_label"] == "u***@test.com"
+            assert "user_email" not in staff_q1["tokens"][0]
 
             # Join u2: u2 gets your_turn_soon + queue_update([u2]), u1 gets queue_update([u1]) without u2
-            t2 = _join(client, "u2@test.com", "cash")
+            t2 = _join(client, repo, "u2@test.com", "cash")
             u1_msg = ws_u1.receive_json()
             assert u1_msg["event"] == "queue_update"
             assert [t["user_email"] for t in u1_msg["tokens"]] == ["u1@test.com"]
@@ -296,7 +304,7 @@ def test_ws_targeting_and_lifecycle_events():
             assert ws_u2.receive_json() == {"event": "queue_update", "service": "cash", "tokens": []}
 
             # Join u2 again, then leave -> queue_update
-            _join(client, "u2@test.com", "cash")
+            _join(client, repo, "u2@test.com", "cash")
             assert ws_u2.receive_json()["event"] == "your_turn_soon"
             assert ws_staff.receive_json()["event"] == "queue_update"
             assert ws_u1.receive_json()["event"] == "queue_update"
@@ -315,12 +323,12 @@ def test_your_turn_soon_fires_once_at_threshold_crossing_only():
     app.dependency_overrides[get_repo] = lambda: repo
 
     u5_jwt = create_access_token("u5@test.com", "user")
-    staff_jwt = create_access_token("staff@queuesmart.test", "staff")
+    staff_jwt = create_access_token("staff@queuesmart.test", "manager", org_id=SEED_ORG["id"])
 
     with TestClient(app) as client:
         # Join 4 users first -> u5 joins at position 5, eta = 4*3 = 12 (no alert)
         for i in range(1, 5):
-            _join(client, f"u{i}@test.com", "cash")
+            _join(client, repo, f"u{i}@test.com", "cash")
 
         with (
             client.websocket_connect(f"/ws/{SEED_ORG['id']}?token={u5_jwt}") as ws_u5,
@@ -329,7 +337,7 @@ def test_your_turn_soon_fires_once_at_threshold_crossing_only():
             assert ws_u5.receive_json()["event"] == "hello"
             assert ws_staff.receive_json()["event"] == "hello"
 
-            t5 = _join(client, "u5@test.com", "cash")
+            t5 = _join(client, repo, "u5@test.com", "cash")
             assert t5["position"] == 5
             assert t5["eta_minutes"] == 12
             assert ws_u5.receive_json()["event"] == "queue_update"

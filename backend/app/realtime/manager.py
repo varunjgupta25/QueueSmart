@@ -5,6 +5,39 @@ from typing import Any
 from fastapi import WebSocket
 
 MAX_CONNECTIONS_PER_USER = 5
+_STAFF_ROLES = frozenset({"staff", "manager", "admin"})
+
+
+def mask_email_for_label(email: str) -> str:
+    cleaned = (email or "").strip().lower()
+    if "@" not in cleaned:
+        return "Customer"
+    local, domain = cleaned.split("@", 1)
+    prefix = local[0] if local else "u"
+    return f"{prefix}***@{domain}"
+
+
+def sanitize_token_for_staff(token: dict[str, Any]) -> dict[str, Any]:
+    """Build staff-facing token payload containing `customer_label` and never `user_email`."""
+    label = str(token.get("customer_label") or "").strip()
+    if not label:
+        label = mask_email_for_label(str(token.get("user_email") or ""))
+    sanitized = {
+        k: v
+        for k, v in token.items()
+        if k not in ("user_email", "qr_src", "_doc_id")
+    }
+    sanitized["customer_label"] = label
+    return sanitized
+
+
+def sanitize_token_for_customer(token: dict[str, Any]) -> dict[str, Any]:
+    """Strip internal-only fields like `qr_src` from customer payloads."""
+    return {
+        k: v
+        for k, v in token.items()
+        if k not in ("qr_src", "customer_label", "_doc_id")
+    }
 
 
 @dataclass(eq=False)
@@ -70,18 +103,28 @@ class ConnectionManager:
         if event_type == "completed":
             return None
 
+        is_staff = conn.role in _STAFF_ROLES
+
         if event_type == "queue_update":
             service = event["service"]
             all_tokens = event["tokens"]
-            if conn.role == "staff":
-                return {"event": "queue_update", "service": service, "tokens": all_tokens}
-            own_tokens = [t for t in all_tokens if t.get("user_email") == conn.email]
+            if is_staff:
+                return {
+                    "event": "queue_update",
+                    "service": service,
+                    "tokens": [sanitize_token_for_staff(t) for t in all_tokens],
+                }
+            own_tokens = [
+                sanitize_token_for_customer(t)
+                for t in all_tokens
+                if t.get("user_email") == conn.email
+            ]
             return {"event": "queue_update", "service": service, "tokens": own_tokens}
 
         owner_email = (event.get("user_email") or "").strip().lower()
 
         if event_type == "called":
-            if conn.role == "staff" or conn.email == owner_email:
+            if is_staff or conn.email == owner_email:
                 return {
                     "event": "called",
                     "token_id": event["token_id"],
@@ -90,7 +133,7 @@ class ConnectionManager:
             return None
 
         if event_type == "skipped":
-            if conn.role == "staff" or conn.email == owner_email:
+            if is_staff or conn.email == owner_email:
                 return {
                     "event": "skipped",
                     "token_id": event["token_id"],

@@ -26,35 +26,16 @@ def configure_test_jwt_secret(monkeypatch):
     get_settings.cache_clear()
 
 
-def test_health_endpoint_reads_and_writes_firestore_document():
-    health_document = Mock()
-    firestore_client = Mock()
-    firestore_client.collection.return_value.document.return_value = health_document
-
-    with patch("app.routers.health.get_firestore_client", return_value=firestore_client):
+def test_health_endpoint_returns_ok_without_touching_firestore():
+    with patch("app.firebase.get_firestore_client", side_effect=AssertionError("Must not call Firestore")):
         with TestClient(app) as client:
             response = client.get("/api/health")
 
     assert response.status_code == 200
-    assert response.json() == {"ok": True, "db": True}
-    firestore_client.collection.assert_called_once_with("_health")
-    health_document.get.assert_called_once_with()
-    health_document.set.assert_called_once_with({"ok": True})
-
-
-def test_health_endpoint_reports_firestore_failure():
-    with patch(
-        "app.routers.health.get_firestore_client",
-        side_effect=RuntimeError("Firestore unavailable"),
-    ):
-        with TestClient(app) as client:
-            response = client.get("/api/health")
-
-    assert response.status_code == 503
-    assert response.json() == {
-        "error": "Firestore is unavailable.",
-        "code": "DB_UNAVAILABLE",
-    }
+    assert response.json() == {"ok": True}
+    assert response.headers.get("x-content-type-options") == "nosniff"
+    assert "frame-ancestors 'none'" in (response.headers.get("content-security-policy") or "")
+    assert response.headers.get("referrer-policy")
 
 
 def test_websocket_endpoint_accepts_and_sends_hello():

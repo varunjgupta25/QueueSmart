@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager, suppress
 import logging
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -13,7 +13,7 @@ from app.deps import get_repo
 from app.engine.queue_engine import expire_overdue_calls
 from app.errors import ApiError, register_exception_handlers
 from app.events import set_event_loop
-from app.routers import admin, auth, counters, health, orgs, queue, websocket
+from app.routers import auth, counters, health, manager, me, orgs, queue, super_admin, websocket
 
 logger = logging.getLogger(__name__)
 
@@ -90,9 +90,22 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    # Frame protection via CSP frame-ancestors 'none'; full CSP omitted because Vite/Tailwind & Google Fonts/html5-qrcode rely on inline styles & remote font stylesheets.
+    response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'none'")
+    return response
+
+
 register_exception_handlers(app)
 
-app.include_router(admin.router)
+app.include_router(super_admin.router)
+app.include_router(manager.router)
+app.include_router(me.router)
 app.include_router(auth.router)
 app.include_router(orgs.router)
 app.include_router(queue.router)

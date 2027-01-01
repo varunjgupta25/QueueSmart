@@ -173,9 +173,9 @@ def test_custom_service_counter_checkin_and_safe_delete():
 
         # 2. Create counter for the custom service
         counter_res = client.post(
-            f"/api/orgs/{SEED_ORG['id']}/counters",
+            "/api/manager/counters",
             headers=staff_headers,
-            json={"service": "general-consultation", "label": "Room 1"},
+            json={"service": "general-consultation", "name": "Room 1"},
         )
         assert counter_res.status_code == 201
         counter_id = counter_res.json()["id"]
@@ -189,9 +189,7 @@ def test_custom_service_counter_checkin_and_safe_delete():
         assert blocked_by_counter.json()["code"] == "SERVICE_IN_USE"
 
         # 4. Customer QR lookup & join see custom label, prefix, and 300s fallback ETA
-        qr_token = client.get(
-            f"/api/orgs/{SEED_ORG['id']}/qr", headers=staff_headers
-        ).json()["qr_token"]
+        qr_token = client.get("/api/manager/qr", headers=staff_headers).json()["qr_token"]
         lookup = client.post(
             "/api/orgs/qr/lookup",
             headers=u1_headers,
@@ -214,16 +212,14 @@ def test_custom_service_counter_checkin_and_safe_delete():
                     "service": "general-consultation",
                     "lat": SEED_ORG["lat"],
                     "lng": SEED_ORG["lng"],
-                    "qr_token": lookup.json()["verified_qr_token"],
+                    "qr_token": qr_token,
                 },
             ).status_code
             == 200
         )
 
         # Second customer sees 300s (5 min) wait ahead
-        qr_token2 = client.get(
-            f"/api/orgs/{SEED_ORG['id']}/qr", headers=staff_headers
-        ).json()["qr_token"]
+        qr_token2 = client.get("/api/manager/qr", headers=staff_headers).json()["qr_token"]
         j2 = client.post(
             "/api/queue/join",
             headers=u2_headers,
@@ -256,7 +252,7 @@ def test_custom_service_counter_checkin_and_safe_delete():
         # Drop counter then delete service -> soft-disabled cleanly, history preserved
         assert (
             client.delete(
-                f"/api/orgs/{SEED_ORG['id']}/counters/{counter_id}",
+                f"/api/manager/counters/{counter_id}",
                 headers=staff_headers,
             ).status_code
             == 200

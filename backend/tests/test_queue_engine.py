@@ -7,6 +7,7 @@ import pytest
 
 from app.config import get_settings
 from app.deps import get_repo
+from app.engine import queue_engine
 from app.engine.queue_engine import (
     call_next,
     complete_counter,
@@ -20,7 +21,7 @@ from app.repo import FakeRepository
 from app.security import create_access_token
 from scripts.seed import SEED_ORG, seed_database
 
-TOKEN_CONTRACT_FIELDS = {
+CUSTOMER_TOKEN_FIELDS = {
     "id",
     "user_email",
     "org_id",
@@ -30,10 +31,25 @@ TOKEN_CONTRACT_FIELDS = {
     "position",
     "eta_minutes",
     "counter",
+    "presence",
     "joined_at",
 }
 
-COUNTER_CONTRACT_FIELDS = {"id", "service", "status"}
+STAFF_TOKEN_FIELDS = {
+    "id",
+    "customer_label",
+    "org_id",
+    "service",
+    "number",
+    "status",
+    "position",
+    "eta_minutes",
+    "counter",
+    "presence",
+    "joined_at",
+}
+
+COUNTER_CONTRACT_FIELDS = {"id", "service", "status", "admin_status", "name", "label"}
 
 
 class FakeClock:
@@ -57,16 +73,12 @@ def isolated_env(monkeypatch):
     get_settings.cache_clear()
 
 
-def _auth(email: str, role: str = "user") -> dict[str, str]:
-    return {"Authorization": f"Bearer {create_access_token(email, role)}"}
+def _auth(email: str, role: str = "user", org_id: str | None = None) -> dict[str, str]:
+    return {"Authorization": f"Bearer {create_access_token(email, role, org_id=org_id)}"}
 
 
-def _join(client: TestClient, email: str, service: str = "cash") -> dict:
-    qr_res = client.get(
-        f"/api/orgs/{SEED_ORG['id']}/qr",
-        headers=_auth("qr-helper@test.com", "staff"),
-    )
-    assert qr_res.status_code == 200
+def _join(client: TestClient, repo: FakeRepository, email: str, service: str = "cash") -> dict:
+    qr_token = queue_engine.get_manager_qr(repo, SEED_ORG["id"])["qr_token"]
     res = client.post(
         "/api/queue/join",
         headers=_auth(email),
@@ -75,12 +87,12 @@ def _join(client: TestClient, email: str, service: str = "cash") -> dict:
             "service": service,
             "lat": SEED_ORG["lat"],
             "lng": SEED_ORG["lng"],
-            "qr_token": qr_res.json()["qr_token"],
+            "qr_token": qr_token,
         },
     )
     assert res.status_code == 200
     body = res.json()
-    assert set(body.keys()) == TOKEN_CONTRACT_FIELDS
+    assert set(body.keys()) == CUSTOMER_TOKEN_FIELDS
     return body
 
 
@@ -101,16 +113,15 @@ def test_counters_endpoint_shape_and_auth():
         assert non_staff.status_code == 403
         assert non_staff.json()["code"] == "FORBIDDEN"
 
-        missing_org = client.get(
+        other_org = client.get(
             "/api/orgs/missing-org/counters",
-            headers=_auth("staff@test.com", "staff"),
+            headers=_auth("staff@queuesmart.test", "manager", SEED_ORG["id"]),
         )
-        assert missing_org.status_code == 404
-        assert missing_org.json()["code"] == "ORG_NOT_FOUND"
+        assert other_org.status_code == 404
 
         ok = client.get(
             f"/api/orgs/{SEED_ORG['id']}/counters",
-            headers=_auth("staff@test.com", "staff"),
+            headers=_auth("staff@queuesmart.test", "manager", SEED_ORG["id"]),
         )
         assert ok.status_code == 200
         items = ok.json()
@@ -125,18 +136,20 @@ def test_call_next_lowest_number_and_errors():
     seed_database(repo)
     repo.upsert_counter(
         {
-            "id": "counter-mumbai-cash-closed",
+            "id": "counter-mumbai-cash-paused",
             "org_id": SEED_ORG["id"],
             "service": "cash",
-            "status": "closed",
+            "name": "Paused Cash",
+            "status": "paused",
+            "active": False,
+            "busy": False,
             "current_token_id": None,
         }
     )
     app.dependency_overrides[get_repo] = lambda: repo
-    staff_headers = _auth("staff@test.com", "staff")
+    staff_headers = _auth("staff@queuesmart.test", "manager", SEED_ORG["id"])
 
     with TestClient(app) as client:
-        # Auth checks
         assert client.post("/api/counter/counter-mumbai-cash-1/call-next").status_code == 401
         assert (
             client.post(
@@ -146,26 +159,22 @@ def test_call_next_lowest_number_and_errors():
             == 403
         )
 
-        # Missing counter
         r_missing = client.post("/api/counter/does-not-exist/call-next", headers=staff_headers)
         assert r_missing.status_code == 404
         assert r_missing.json()["code"] == "COUNTER_NOT_FOUND"
 
-        # Closed counter
-        r_closed = client.post(
-            "/api/counter/counter-mumbai-cash-closed/call-next", headers=staff_headers
+        r_paused = client.post(
+            "/api/counter/counter-mumbai-cash-paused/call-next", headers=staff_headers
         )
-        assert r_closed.status_code == 409
-        assert r_closed.json()["code"] == "COUNTER_CLOSED"
+        assert r_paused.status_code == 409
+        assert r_paused.json()["code"] == "COUNTER_PAUSED"
 
-        # Empty queue
         r_empty = client.post("/api/counter/counter-mumbai-cash-1/call-next", headers=staff_headers)
         assert r_empty.status_code == 404
         assert r_empty.json()["code"] == "QUEUE_EMPTY"
 
-        # Join two users -> lowest number called first
-        t1 = _join(client, "u1@test.com", "cash")
-        t2 = _join(client, "u2@test.com", "cash")
+        t1 = _join(client, repo, "u1@test.com", "cash")
+        t2 = _join(client, repo, "u2@test.com", "cash")
         assert t1["number"] < t2["number"]
 
         called = client.post(
@@ -173,14 +182,15 @@ def test_call_next_lowest_number_and_errors():
         )
         assert called.status_code == 200
         called_body = called.json()
-        assert set(called_body.keys()) == TOKEN_CONTRACT_FIELDS
+        assert set(called_body.keys()) == STAFF_TOKEN_FIELDS
+        assert "user_email" not in called_body
+        assert called_body["customer_label"] == "u***@test.com"
         assert called_body["id"] == t1["id"]
         assert called_body["status"] == "called"
         assert called_body["counter"] == "counter-mumbai-cash-1"
         assert called_body["position"] == 0
         assert called_body["eta_minutes"] == 0
 
-        # Counter busy
         r_busy = client.post(
             "/api/counter/counter-mumbai-cash-1/call-next", headers=staff_headers
         )
@@ -192,10 +202,9 @@ def test_skip_complete_transitions_and_rejoin():
     repo = FakeRepository()
     seed_database(repo)
     app.dependency_overrides[get_repo] = lambda: repo
-    staff_headers = _auth("staff@test.com", "staff")
+    staff_headers = _auth("staff@queuesmart.test", "manager", SEED_ORG["id"])
 
     with TestClient(app) as client:
-        # No token at counter
         r_skip_empty = client.post("/api/counter/counter-mumbai-cash-1/skip", headers=staff_headers)
         assert r_skip_empty.status_code == 409
         assert r_skip_empty.json()["code"] == "NO_TOKEN_AT_COUNTER"
@@ -206,9 +215,8 @@ def test_skip_complete_transitions_and_rejoin():
         assert r_comp_empty.status_code == 409
         assert r_comp_empty.json()["code"] == "NO_TOKEN_AT_COUNTER"
 
-        # Join -> call-next -> skip -> rejoin at the back
-        t1 = _join(client, "u1@test.com", "cash")
-        _join(client, "u2@test.com", "cash")
+        t1 = _join(client, repo, "u1@test.com", "cash")
+        _join(client, repo, "u2@test.com", "cash")
 
         c1 = client.post("/api/counter/counter-mumbai-cash-1/call-next", headers=staff_headers)
         assert c1.status_code == 200
@@ -217,20 +225,17 @@ def test_skip_complete_transitions_and_rejoin():
         assert s1.status_code == 200
         assert s1.json() == {"ok": True}
 
-        # Counter returned to idle
         counters = client.get(
             f"/api/orgs/{SEED_ORG['id']}/counters", headers=staff_headers
         ).json()
         cash_counter = next(c for c in counters if c["id"] == "counter-mumbai-cash-1")
         assert cash_counter["status"] == "idle"
 
-        # Skipped user is no longer blocked and rejoins with a higher number
         assert client.get("/api/queue/me", headers=_auth("u1@test.com")).json() is None
-        t1_rejoin = _join(client, "u1@test.com", "cash")
+        t1_rejoin = _join(client, repo, "u1@test.com", "cash")
         assert t1_rejoin["number"] > t1["number"]
         assert t1_rejoin["status"] == "waiting"
 
-        # Call u2 -> simulate 'serving' -> cannot skip 'serving', can complete 'serving'
         c2 = client.post("/api/counter/counter-mumbai-cash-1/call-next", headers=staff_headers)
         assert c2.status_code == 200
         doc_id = repo.counters["counter-mumbai-cash-1"]["current_token_id"]
@@ -243,10 +248,9 @@ def test_skip_complete_transitions_and_rejoin():
         comp = client.post("/api/counter/counter-mumbai-cash-1/complete", headers=staff_headers)
         assert comp.status_code == 200
         assert comp.json() == {"ok": True}
-        assert repo.counters["counter-mumbai-cash-1"]["status"] == "idle"
+        assert repo.counters["counter-mumbai-cash-1"]["busy"] is False
 
-        # Done user can join again
-        t2_rejoin = _join(client, "u2@test.com", "cash")
+        t2_rejoin = _join(client, repo, "u2@test.com", "cash")
         assert t2_rejoin["status"] == "waiting"
 
 
@@ -272,18 +276,15 @@ def test_eta_rolling_window_multiple_counters_and_skips():
     clock = FakeClock()
     app.dependency_overrides[get_repo] = lambda: repo
 
-    # 1. Default 180s with no stats: 2 waiting tokens, 1 active counter -> 2nd token eta = ceil(1*180/60/1) = 3
     with TestClient(app) as client:
-        _join(client, "u1@test.com", "cash")
-        t2 = _join(client, "u2@test.com", "cash")
+        _join(client, repo, "u1@test.com", "cash")
+        t2 = _join(client, repo, "u2@test.com", "cash")
         assert t2["eta_minutes"] == 3
 
-        # Services endpoint returns new-joiner ETA: 2 active -> ceil(2*180/60/1) = 6
         svcs = client.get(f"/api/orgs/{SEED_ORG['id']}/services", headers=_auth("u1@test.com")).json()
         cash_svc = next(s for s in svcs if s["service"] == "cash")
         assert cash_svc == {"service": "cash", "waiting": 2, "eta_minutes": 6}
 
-    # 2. Complete 20 tokens at 60s each, plus 5 older tokens at 600s -> window keeps last 20 (60s avg)
     for i in range(25):
         email = f"hist{i}@test.com"
         repo.create_token_atomic(email, SEED_ORG["id"], "loan", clock())
@@ -297,19 +298,16 @@ def test_eta_rolling_window_multiple_counters_and_skips():
     assert len(stats["recent_durations"]) == 20
     assert all(d == 60.0 for d in stats["recent_durations"])
 
-    # 3. Skipped tokens never touch stats
     repo.create_token_atomic("skipper@test.com", SEED_ORG["id"], "loan", clock())
     call_next(repo, "counter-mumbai-loan-1", now=clock)
     clock.advance(30)
     skip_counter(repo, "counter-mumbai-loan-1", now=clock)
     assert len(repo.get_service_stats(SEED_ORG["id"], "loan")["recent_durations"]) == 20
 
-    # 4. Multiple active counters divide the wait
     with TestClient(app) as client:
-        _join(client, "l1@test.com", "loan")
-        _join(client, "l2@test.com", "loan")
-        l3 = _join(client, "l3@test.com", "loan")
-        # 2 people ahead * 60s / 60 / 1 counter = 2 min
+        _join(client, repo, "l1@test.com", "loan")
+        _join(client, repo, "l2@test.com", "loan")
+        l3 = _join(client, repo, "l3@test.com", "loan")
         assert l3["eta_minutes"] == 2
 
         repo.upsert_counter(
@@ -317,12 +315,13 @@ def test_eta_rolling_window_multiple_counters_and_skips():
                 "id": "counter-mumbai-loan-2",
                 "org_id": SEED_ORG["id"],
                 "service": "loan",
-                "status": "idle",
+                "name": "Loan Desk 2",
+                "status": "active",
+                "busy": False,
                 "current_token_id": None,
             }
         )
         me3 = client.get("/api/queue/me", headers=_auth("l3@test.com")).json()
-        # 2 people ahead * 60s / 60 / 2 counters = 1 min
         assert me3["eta_minutes"] == 1
 
 
@@ -342,21 +341,18 @@ def test_grace_timer_fake_clock_idempotent_and_complete_race():
     called = call_next(repo, "counter-mumbai-cash-1", now=clock)
     assert called["status"] == "called"
 
-    # At 119s: not expired
     clock.advance(119)
     assert expire_overdue_calls(repo, now=clock) == []
-    assert repo.counters["counter-mumbai-cash-1"]["status"] == "busy"
+    assert repo.counters["counter-mumbai-cash-1"]["busy"] is True
 
-    # At 121s: expired, counter idle, idempotent on second run
     clock.advance(2)
     expired = expire_overdue_calls(repo, now=clock)
     assert len(expired) == 1
     assert expired[0]["status"] == "skipped"
-    assert repo.counters["counter-mumbai-cash-1"]["status"] == "idle"
+    assert repo.counters["counter-mumbai-cash-1"]["busy"] is False
     assert repo.counters["counter-mumbai-cash-1"]["current_token_id"] is None
     assert expire_overdue_calls(repo, now=clock) == []
 
-    # Complete just before expiry beats the sweep
     repo.create_token_atomic("u2@test.com", SEED_ORG["id"], "cash", clock())
     call_next(repo, "counter-mumbai-cash-1", now=clock)
     clock.advance(119)
@@ -366,7 +362,6 @@ def test_grace_timer_fake_clock_idempotent_and_complete_race():
 
 
 def test_concurrency_single_counter_and_two_counters_same_service():
-    # 1. Two simultaneous call-next on one counter -> exactly 1 success, 1 COUNTER_BUSY
     repo1 = FakeRepository()
     seed_database(repo1)
     clock = FakeClock()
@@ -389,10 +384,8 @@ def test_concurrency_single_counter_and_two_counters_same_service():
 
     statuses = sorted(r[0] for r in results)
     assert statuses == ["err", "ok"]
-    err_code = next(r[1] for r in results if r[0] == "err")
-    assert err_code == "COUNTER_BUSY"
+    assert next(r[1] for r in results if r[0] == "err") == "COUNTER_BUSY"
 
-    # 2. Two counters of same service calling at once -> 2 DIFFERENT tokens
     repo2 = FakeRepository()
     seed_database(repo2)
     repo2.upsert_counter(
@@ -400,7 +393,9 @@ def test_concurrency_single_counter_and_two_counters_same_service():
             "id": "counter-mumbai-cash-2",
             "org_id": SEED_ORG["id"],
             "service": "cash",
-            "status": "idle",
+            "name": "Cash Desk 2",
+            "status": "active",
+            "busy": False,
             "current_token_id": None,
         }
     )

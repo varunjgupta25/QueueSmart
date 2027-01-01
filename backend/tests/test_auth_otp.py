@@ -238,6 +238,18 @@ def test_protected_endpoint_401_cases():
 
 def test_require_staff_returns_403_for_normal_user():
     repo = FakeRepository()
+    repo.upsert_org({"id": "org-1", "name": "Branch 1", "type": "bank", "lat": 19.0, "lng": 72.8, "status": "active"})
+    repo.upsert_staff_allowlist_entry(
+        {
+            "email": "staff@test.com",
+            "role": "staff",
+            "org_id": "org-1",
+            "status": "active",
+            "created_by": "super@test.com",
+            "created_at": "2026-12-21T00:00:00Z",
+            "updated_at": "2026-12-21T00:00:00Z",
+        }
+    )
     app.dependency_overrides[get_repo] = lambda: repo
 
     @app.get("/api/_test-staff-only")
