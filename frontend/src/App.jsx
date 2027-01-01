@@ -5,6 +5,7 @@ import { LoginPage } from './pages/LoginPage';
 import { VerifyOtpPage } from './pages/VerifyOtpPage';
 import { UserCheckInPage } from './pages/user/UserCheckInPage';
 import { UserLiveTokenPage } from './pages/user/UserLiveTokenPage';
+import { UserProfilePage } from './pages/user/UserProfilePage';
 import { OrgLoginPage } from './pages/org/OrgLoginPage';
 import { OrgCounterPage } from './pages/org/OrgCounterPage';
 import { OrgEntranceQrPage } from './pages/org/OrgEntranceQrPage';
@@ -33,9 +34,17 @@ export default function App() {
           <Route path="/terms" element={<TermsPage />} />
 
           <Route
-            path="/user"
+            path="/user/profile"
             element={
               <ProtectedRoute requiredRole="user" loginPath="/login">
+                <UserProfilePage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/user"
+            element={
+              <ProtectedRoute requiredRole="user" loginPath="/login" requireProfile>
                 <UserCheckInPage />
               </ProtectedRoute>
             }
@@ -43,7 +52,7 @@ export default function App() {
           <Route
             path="/user/checkin"
             element={
-              <ProtectedRoute requiredRole="user" loginPath="/login">
+              <ProtectedRoute requiredRole="user" loginPath="/login" requireProfile>
                 <UserCheckInPage />
               </ProtectedRoute>
             }
@@ -51,7 +60,7 @@ export default function App() {
           <Route
             path="/user/token"
             element={
-              <ProtectedRoute requiredRole="user" loginPath="/login">
+              <ProtectedRoute requiredRole="user" loginPath="/login" requireProfile>
                 <UserLiveTokenPage />
               </ProtectedRoute>
             }

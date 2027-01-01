@@ -30,7 +30,9 @@ export function Navbar({
               {subtitle}
             </span>
             {user?.email && (
-              <span className="font-body text-body-md text-muted truncate">{user.email}</span>
+              <span className="font-body text-body-md text-muted truncate">
+                {user.full_name ? `${user.full_name} · ${user.email}` : user.email}
+              </span>
             )}
           </div>
         </div>

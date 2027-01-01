@@ -3,8 +3,8 @@ import { Link, Navigate, useNavigate } from 'react-router-dom';
 import { ArrowLeft } from 'lucide-react';
 import { requestOtp, verifyOtp } from '../api';
 import { getErrorMessage } from '../api/errorMessages';
+import { isProfileComplete, useAuth } from '../auth/AuthContext';
 import { isStaffPortalRole } from '../auth/ProtectedRoute';
-import { useAuth } from '../auth/AuthContext';
 import { AlertBanner } from '../components/AlertBanner';
 import { Footer } from '../components/Footer';
 import { OtpInput } from '../components/OtpInput';
@@ -29,7 +29,12 @@ export function VerifyOtpPage() {
   }, [seconds]);
 
   if (isAuthenticated) {
-    return <Navigate to={isStaffPortalRole(user?.role) ? '/org' : '/user'} replace />;
+    const target = isStaffPortalRole(user?.role)
+      ? '/org'
+      : isProfileComplete(user)
+        ? '/user'
+        : '/user/profile';
+    return <Navigate to={target} replace />;
   }
 
   if (!pendingEmail) {
@@ -51,7 +56,12 @@ export function VerifyOtpPage() {
     try {
       const result = await verifyOtp(pendingEmail, otp);
       login(result);
-      navigate(isStaffPortalRole(result.user.role) ? '/org' : '/user', { replace: true });
+      const nextRoute = isStaffPortalRole(result.user.role)
+        ? '/org'
+        : isProfileComplete(result.user)
+          ? '/user'
+          : '/user/profile';
+      navigate(nextRoute, { replace: true });
     } catch (err) {
       setErrorMessage(getErrorMessage(err, 'Invalid OTP. Please try again.'));
       setOtp('');

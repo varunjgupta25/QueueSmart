@@ -3,8 +3,8 @@ import { Link, Navigate, useNavigate } from 'react-router-dom';
 import { requestOtp } from '../api';
 import { getErrorMessage } from '../api/errorMessages';
 import { consumeSessionExpiredMessage } from '../api/http';
+import { isProfileComplete, useAuth } from '../auth/AuthContext';
 import { isStaffPortalRole } from '../auth/ProtectedRoute';
-import { useAuth } from '../auth/AuthContext';
 import { AlertBanner } from '../components/AlertBanner';
 import { BrandMark } from '../components/BrandMark';
 import { Footer } from '../components/Footer';
@@ -21,7 +21,12 @@ export function LoginPage() {
   const navigate = useNavigate();
 
   if (isAuthenticated) {
-    return <Navigate to={isStaffPortalRole(user?.role) ? '/org' : '/user'} replace />;
+    const target = isStaffPortalRole(user?.role)
+      ? '/org'
+      : isProfileComplete(user)
+        ? '/user'
+        : '/user/profile';
+    return <Navigate to={target} replace />;
   }
 
   const handleSubmit = async (e) => {

@@ -7,6 +7,74 @@ const USER_KEY = 'queuesmart_user';
 const TAB_TOKEN_KEY = 'queuesmart_tab_token';
 const TAB_USER_KEY = 'queuesmart_tab_user';
 const PENDING_EMAIL_KEY = 'queuesmart_pending_email';
+const USER_PROFILES_KEY = 'queuesmart_user_profiles_v1';
+
+function readProfilesMap() {
+  try {
+    const raw = localStorage.getItem(USER_PROFILES_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function readSavedProfileForEmail(email) {
+  const key = String(email || '').trim().toLowerCase();
+  if (!key) return null;
+  const map = readProfilesMap();
+  const profile = map[key];
+  if (!profile || typeof profile !== 'object') return null;
+  if (!profile.full_name || !profile.phone_number || !profile.age) return null;
+  return profile;
+}
+
+export function saveProfileForEmail(email, profile) {
+  const key = String(email || '').trim().toLowerCase();
+  if (!key) return;
+  try {
+    const map = readProfilesMap();
+    map[key] = {
+      full_name: String(profile.full_name || '').trim(),
+      phone_number: String(profile.phone_number || '').trim(),
+      age: Number(profile.age),
+      updated_at: new Date().toISOString(),
+    };
+    localStorage.setItem(USER_PROFILES_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function isProfileComplete(user) {
+  if (!user) return false;
+  if (user.role === 'staff' || user.role === 'admin') return true;
+  if (
+    user.full_name &&
+    String(user.full_name).trim().length >= 2 &&
+    user.phone_number &&
+    String(user.phone_number).trim().length >= 7 &&
+    Number(user.age) >= 1
+  ) {
+    return true;
+  }
+  return Boolean(readSavedProfileForEmail(user.email));
+}
+
+function hydrateUserWithProfile(user) {
+  if (!user || !user.email) return user;
+  if (user.role === 'staff' || user.role === 'admin') return user;
+  if (user.full_name && user.phone_number && user.age) {
+    return { ...user, profile_completed: true };
+  }
+  const saved = readSavedProfileForEmail(user.email);
+  if (!saved) return user;
+  return {
+    ...user,
+    ...saved,
+    profile_completed: true,
+  };
+}
 
 function readStoredAuth() {
   try {
@@ -15,17 +83,18 @@ function readStoredAuth() {
     if (tabToken && rawTabUser) {
       const tabUser = JSON.parse(rawTabUser);
       if (tabUser?.email && tabUser?.role) {
-        return { token: tabToken, user: tabUser };
+        return { token: tabToken, user: hydrateUserWithProfile(tabUser) };
       }
     }
 
     const token = localStorage.getItem(TOKEN_KEY);
     const rawUser = localStorage.getItem(USER_KEY);
-    const user = rawUser ? JSON.parse(rawUser) : null;
-    if (token && user && user.email && user.role) {
+    const parsedUser = rawUser ? JSON.parse(rawUser) : null;
+    if (token && parsedUser && parsedUser.email && parsedUser.role) {
+      const hydrated = hydrateUserWithProfile(parsedUser);
       sessionStorage.setItem(TAB_TOKEN_KEY, token);
-      sessionStorage.setItem(TAB_USER_KEY, JSON.stringify(user));
-      return { token, user };
+      sessionStorage.setItem(TAB_USER_KEY, JSON.stringify(hydrated));
+      return { token, user: hydrated };
     }
   } catch {
     // Ignore corrupted storage entries
@@ -64,17 +133,39 @@ export function AuthProvider({ children }) {
   const login = useCallback((authPayload) => {
     const { token, user } = authPayload || {};
     if (!token || !user) return;
-    setAuth({ token, user });
+    const hydratedUser = hydrateUserWithProfile(user);
+    setAuth({ token, user: hydratedUser });
     setPendingEmailState('');
     try {
       localStorage.setItem(TOKEN_KEY, token);
-      localStorage.setItem(USER_KEY, JSON.stringify(user));
+      localStorage.setItem(USER_KEY, JSON.stringify(hydratedUser));
       sessionStorage.setItem(TAB_TOKEN_KEY, token);
-      sessionStorage.setItem(TAB_USER_KEY, JSON.stringify(user));
+      sessionStorage.setItem(TAB_USER_KEY, JSON.stringify(hydratedUser));
       sessionStorage.removeItem(PENDING_EMAIL_KEY);
     } catch {
       // Ignore storage errors
     }
+  }, []);
+
+  const updateProfile = useCallback((profile) => {
+    setAuth((prev) => {
+      if (!prev?.user) return prev;
+      saveProfileForEmail(prev.user.email, profile);
+      const nextUser = {
+        ...prev.user,
+        full_name: String(profile.full_name || '').trim(),
+        phone_number: String(profile.phone_number || '').trim(),
+        age: Number(profile.age),
+        profile_completed: true,
+      };
+      try {
+        localStorage.setItem(USER_KEY, JSON.stringify(nextUser));
+        sessionStorage.setItem(TAB_USER_KEY, JSON.stringify(nextUser));
+      } catch {
+        // Ignore storage errors
+      }
+      return { ...prev, user: nextUser };
+    });
   }, []);
 
   const logout = useCallback(() => {
@@ -107,9 +198,10 @@ export function AuthProvider({ children }) {
       pendingEmail,
       setPendingEmail,
       login,
+      updateProfile,
       logout,
     }),
-    [auth, pendingEmail, setPendingEmail, login, logout]
+    [auth, pendingEmail, setPendingEmail, login, updateProfile, logout]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

@@ -1,11 +1,16 @@
 import { Navigate } from 'react-router-dom';
-import { useAuth } from './AuthContext';
+import { isProfileComplete, useAuth } from './AuthContext';
 
 export function isStaffPortalRole(role) {
   return role === 'staff' || role === 'admin';
 }
 
-export function ProtectedRoute({ requiredRole, loginPath = '/login', children }) {
+export function ProtectedRoute({
+  requiredRole,
+  requireProfile = false,
+  loginPath = '/login',
+  children,
+}) {
   const { isAuthenticated, user } = useAuth();
 
   if (!isAuthenticated) {
@@ -22,6 +27,10 @@ export function ProtectedRoute({ requiredRole, loginPath = '/login', children })
   if (requiredRole && user?.role !== requiredRole) {
     const fallbackHome = isStaffPortalRole(user?.role) ? '/org' : '/user';
     return <Navigate to={fallbackHome} replace />;
+  }
+
+  if (requiredRole === 'user' && requireProfile && !isProfileComplete(user)) {
+    return <Navigate to="/user/profile" replace />;
   }
 
   return children;

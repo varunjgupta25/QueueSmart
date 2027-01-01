@@ -125,6 +125,17 @@ export async function demoStaffLogin() {
   });
 }
 
+// TEMP: persist profile locally until backend user-profile endpoint is wired to counter views
+export async function saveUserProfile({ full_name, phone_number, age }) {
+  await delay(120);
+  return {
+    full_name: String(full_name || '').trim(),
+    phone_number: String(phone_number || '').trim(),
+    age: Number(age),
+    profile_completed: true,
+  };
+}
+
 // TEMP: real call lands when backend orgs endpoint is swapped in
 export async function getOrgs() {
   if (USE_MOCKS) {
